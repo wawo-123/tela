@@ -73,14 +73,16 @@ __device__ __forceinline__ void transpose_store_v(const __nv_bfloat16* sv, uint3
 }
 
 __global__ void __launch_bounds__(warps * 32)
-    sample_k_int8(const Source src, const std::int32_t* order, int rows, int tiles, int n_samples, DenseOperands ops) {
+    sample_k_int8(const Source src, const std::int32_t* order, const std::uint64_t* tile_valid_mask, int rows,
+                  int tiles, int n_samples, DenseOperands ops) {
   const int h = blockIdx.x, s_idx = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int t = tiles <= n_samples ? s_idx : (s_idx * (tiles - 1)) / (n_samples - 1);
+  const std::uint64_t mask = tile_mask_of(tile_valid_mask, t, rows);
   __shared__ float part[warps][head_dim];
   float acc[4] = {0.f, 0.f, 0.f, 0.f};
   for (int i = 0; i < rows_per_warp; ++i) {
-    const int r = t * tile + warp * rows_per_warp + i;
-    if (r < rows) {
+    const int key = warp * rows_per_warp + i, r = t * tile + key;
+    if ((mask >> key) & 1ull) {
       const int e = order ? order[std::size_t(h) * rows + r] : r;
       float x[4];
       load_head_row(src.k, src.k_norm, src, e, h, lane, x);
@@ -99,39 +101,45 @@ __global__ void __launch_bounds__(warps * 32)
   }
 }
 
-__global__ void reduce_tiles_int8(int rows, int tiles, int n_samples, DenseOperands ops) {
+__global__ void reduce_tiles_int8(const std::uint64_t* tile_valid_mask, int rows, int tiles, int n_samples,
+                                  DenseOperands ops) {
   const int h = blockIdx.x, d = threadIdx.x;
   float sum = 0.f;
   int sampled_rows = 0;
+  int n_valid = 0;
   for (int i = 0; i < n_samples; ++i) {
     const int t = tiles <= n_samples ? i : (i * (tiles - 1)) / (n_samples - 1);
-    sampled_rows += min(tile, rows - t * tile);
+    const int count = __popcll(tile_mask_of(tile_valid_mask, t, rows));
+    sampled_rows += count;
+    if (count > 0) ++n_valid;
     sum += ops.k_sum[(std::size_t(h) * n_samples + i) * head_dim + d];
   }
   float center = sampled_rows > 0 ? sum / float(sampled_rows) : 0.f;
-  if (n_samples >= 3) {
-    auto tile_mean = [&](int i) {
-      const int t = tiles <= n_samples ? i : (i * (tiles - 1)) / (n_samples - 1);
-      const int count = min(tile, rows - t * tile);
-      return ops.k_sum[(std::size_t(h) * n_samples + i) * head_dim + d] / float(count);
-    };
+  if (n_valid >= 3) {
     __shared__ float s[k_sample_target][head_dim];
+    int inserted = 0;
     for (int i = 0; i < n_samples; ++i) {
-      const float v = tile_mean(i);
-      int j = i;
+      const int t = tiles <= n_samples ? i : (i * (tiles - 1)) / (n_samples - 1);
+      const int count = __popcll(tile_mask_of(tile_valid_mask, t, rows));
+      if (count == 0) continue;
+      const float v = ops.k_sum[(std::size_t(h) * n_samples + i) * head_dim + d] / float(count);
+      int j = inserted++;
       while (j > 0 && s[j - 1][d] > v) {
         s[j][d] = s[j - 1][d];
         --j;
       }
       s[j][d] = v;
     }
-    const float med = s[n_samples / 2][d];
+    const float med = s[n_valid / 2][d];
     __shared__ float red[2][4];
     __shared__ int use_med;
     float n0 = 0.f, n1 = 0.f;
     const int warp = d >> 5, lane = d & 31;
     for (int i = 0; i < n_samples; ++i) {
-      const float tm = tile_mean(i);
+      const int t = tiles <= n_samples ? i : (i * (tiles - 1)) / (n_samples - 1);
+      const int count = __popcll(tile_mask_of(tile_valid_mask, t, rows));
+      if (count == 0) continue;
+      const float tm = ops.k_sum[(std::size_t(h) * n_samples + i) * head_dim + d] / float(count);
       float sq0 = (tm - center) * (tm - center), sq1 = (tm - med) * (tm - med);
 #pragma unroll
       for (int o = 16; o; o >>= 1) {
@@ -155,7 +163,8 @@ __global__ void reduce_tiles_int8(int rows, int tiles, int n_samples, DenseOpera
 
 // Shared union (16 KB) + peak/inv_u_s (2.5 KB) = 18.9 KB smem -> 5 CTAs/SM (40 warps/SM) with bank-conflict-free uint32 V^T.
 __global__ void __launch_bounds__(warps * 32)
-    prepare_kv_int8(const Source src, const std::int32_t* order, int rows, int tiles, bool is_centred, DenseOperands ops) {
+    prepare_kv_int8(const Source src, const std::int32_t* order, const std::uint64_t* tile_valid_mask, int rows,
+                    int tiles, bool is_centred, DenseOperands ops) {
   __shared__ __align__(16) union {
     __nv_bfloat16 sv[tile * head_dim];
     uint32_t vt[head_dim * vt_stride];
@@ -165,6 +174,7 @@ __global__ void __launch_bounds__(warps * 32)
 
   const int h = blockIdx.x, t = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const std::uint64_t mask = tile_mask_of(tile_valid_mask, t, rows);
   const float4 mean = is_centred ? make_float4(0.f, 0.f, 0.f, 0.f)
                                  : *reinterpret_cast<const float4*>(ops.k_mean + h * head_dim + 4 * lane);
 
@@ -172,9 +182,10 @@ __global__ void __launch_bounds__(warps * 32)
   for (int i = 0; i < rows_per_warp; ++i) {
     const int key = warp * rows_per_warp + i, r = t * tile + key;
     const int slot = slot_of(key);
+    const bool valid = ((mask >> key) & 1ull) != 0ull;
     float x[4] = {0.f, 0.f, 0.f, 0.f}, v[4] = {0.f, 0.f, 0.f, 0.f};
     uint2 vraw = make_uint2(0u, 0u);
-    if (r < rows) {
+    if (valid) {
       const int e = order ? order[std::size_t(h) * rows + r] : r;
       load_head_row(src.k, src.k_norm, src, e, h, lane, x);
       x[0] -= mean.x, x[1] -= mean.y, x[2] -= mean.z, x[3] -= mean.w;
@@ -192,7 +203,7 @@ __global__ void __launch_bounds__(warps * 32)
     const float inv = a > 0.f ? 127.f / a : 0.f, scale = a / 127.f;
     const std::size_t at = (std::size_t(h) * tiles + t) * tile + slot;
     *reinterpret_cast<uint32_t*>(ops.k + at * head_dim + 4 * lane) = pack_s8x4(x[0] * inv, x[1] * inv, x[2] * inv, x[3] * inv);
-    if (lane == 0) ops.k_scale[at] = r < rows ? make_float2(scale, -12582912.f * scale) : make_float2(0.f, -3e38f);
+    if (lane == 0) ops.k_scale[at] = valid ? make_float2(scale, -12582912.f * scale) : make_float2(0.f, -3e38f);
   }
 
   if (warp < 4) {
@@ -219,16 +230,18 @@ __global__ void __launch_bounds__(warps * 32)
 
 template <Path path>
 __global__ void __launch_bounds__(warps * 32, 4)
-    sum_k(const Source src, const std::int32_t* order, int rows, int tiles, int h0, int k_stride, DenseOperands ops) {
+    sum_k(const Source src, const std::int32_t* order, const std::uint64_t* tile_valid_mask, int rows, int tiles,
+          int h0, int k_stride, DenseOperands ops) {
   const int h = h0 + blockIdx.x, t = blockIdx.y;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const std::uint64_t mask = tile_mask_of(tile_valid_mask, t, rows);
   const bool do_k = (src.input != Input::centred) && (k_stride <= 1 || (t % k_stride == 0));
   __shared__ float part[warps][head_dim], peak[warps][head_dim];
   float acc[4] = {0.f, 0.f, 0.f, 0.f}, top[4] = {0.f, 0.f, 0.f, 0.f};
   for (int i = 0; i < rows_per_warp; ++i) {
-    const int r = t * tile + warp * rows_per_warp + i;
+    const int key = warp * rows_per_warp + i, r = t * tile + key;
     float v[4] = {0.f, 0.f, 0.f, 0.f};
-    if (r < rows) {
+    if ((mask >> key) & 1ull) {
       const int e = order ? order[std::size_t(h) * rows + r] : r;
       if (do_k) {
         float x[4];
@@ -273,7 +286,8 @@ __global__ void __launch_bounds__(warps * 32, 4)
 }
 
 template <Path path>
-__global__ void reduce_tiles(int rows, int tiles, int h0, int k_stride, bool is_centred, DenseOperands ops) {
+__global__ void reduce_tiles(const std::uint64_t* tile_valid_mask, int rows, int tiles, int h0, int k_stride,
+                             bool is_centred, DenseOperands ops) {
   const int h = h0 + blockIdx.x, d = threadIdx.x;
   float sum = 0.f, most = 0.f;
   int sampled_rows = 0;
@@ -281,7 +295,7 @@ __global__ void reduce_tiles(int rows, int tiles, int h0, int k_stride, bool is_
     const int step = k_stride > 1 ? k_stride : 1;
     for (int t = 0; t < tiles; t += step) {
       sum += ops.k_sum[(std::size_t(h) * tiles + t) * head_dim + d];
-      sampled_rows += min(tile, rows - t * tile);
+      sampled_rows += __popcll(tile_mask_of(tile_valid_mask, t, rows));
     }
   }
   if constexpr (path == Path::mma_fp8) {
@@ -295,9 +309,11 @@ __global__ void reduce_tiles(int rows, int tiles, int h0, int k_stride, bool is_
 
 template <Path path>
 __global__ void __launch_bounds__(warps * 32)
-    quantize_k(const Source src, const std::int32_t* order, int rows, int tiles, int h0, DenseOperands ops) {
+    quantize_k(const Source src, const std::int32_t* order, const std::uint64_t* tile_valid_mask, int rows, int tiles,
+               int h0, DenseOperands ops) {
   const int h = h0 + blockIdx.x, t = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const std::uint64_t mask = tile_mask_of(tile_valid_mask, t, rows);
   __shared__ __align__(16) union {
     __nv_bfloat16 sv[path == Path::mma_fp8 ? tile * head_dim : 8];
     uint32_t vt[path == Path::mma_fp8 ? head_dim * vt_stride : 4];
@@ -307,9 +323,10 @@ __global__ void __launch_bounds__(warps * 32)
   for (int i = 0; i < rows_per_warp; ++i) {
     const int key = warp * rows_per_warp + i, r = t * tile + key;
     const int slot = is_8bit(path) ? slot_of(key) : key;
+    const bool valid = ((mask >> key) & 1ull) != 0ull;
     float x[4] = {0.f, 0.f, 0.f, 0.f};
     uint2 vraw = make_uint2(0u, 0u);
-    if (r < rows) {
+    if (valid) {
       const int e = order ? order[std::size_t(h) * rows + r] : r;
       load_head_row(src.k, src.k_norm, src, e, h, lane, x);
       x[0] -= mean.x, x[1] -= mean.y, x[2] -= mean.z, x[3] -= mean.w;
@@ -327,7 +344,7 @@ __global__ void __launch_bounds__(warps * 32)
     const float inv = a > 0.f ? 127.f / a : 0.f, scale = a / 127.f;
     const std::size_t at = (std::size_t(h) * tiles + t) * tile + slot;
     *reinterpret_cast<uint32_t*>(ops.k + at * head_dim + 4 * lane) = pack_s8x4(x[0] * inv, x[1] * inv, x[2] * inv, x[3] * inv);
-    if (lane == 0) ops.k_scale[at] = r < rows ? make_float2(scale, -12582912.f * scale) : make_float2(0.f, -3e38f);
+    if (lane == 0) ops.k_scale[at] = valid ? make_float2(scale, -12582912.f * scale) : make_float2(0.f, -3e38f);
   }
   if constexpr (path == Path::mma_fp8) {
     __syncthreads();
@@ -338,27 +355,31 @@ __global__ void __launch_bounds__(warps * 32)
 }
 
 template <Path path>
-void prepare(const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops, cudaStream_t stream) {
+void prepare(const Source& src, const std::int32_t* order, const std::uint64_t* tile_valid_mask, int rows, int heads,
+             const DenseOperands& ops, cudaStream_t stream) {
   const int tiles = div_up(rows, tile);
   if constexpr (path == Path::mma_int8) {
     if (src.input != Input::centred) {
       const int n_samples = std::min(tiles, k_sample_target);
-      sample_k_int8<<<dim3(heads, n_samples), warps * 32, 0, stream>>>(src, order, rows, tiles, n_samples, ops);
+      sample_k_int8<<<dim3(heads, n_samples), warps * 32, 0, stream>>>(src, order, tile_valid_mask, rows, tiles,
+                                                                       n_samples, ops);
       CUDA_CHECK(cudaGetLastError());
-      reduce_tiles_int8<<<heads, head_dim, 0, stream>>>(rows, tiles, n_samples, ops);
+      reduce_tiles_int8<<<heads, head_dim, 0, stream>>>(tile_valid_mask, rows, tiles, n_samples, ops);
       CUDA_CHECK(cudaGetLastError());
     }
-    prepare_kv_int8<<<dim3(heads, tiles), warps * 32, 0, stream>>>(src, order, rows, tiles, src.input == Input::centred, ops);
+    prepare_kv_int8<<<dim3(heads, tiles), warps * 32, 0, stream>>>(src, order, tile_valid_mask, rows, tiles,
+                                                                   src.input == Input::centred, ops);
     CUDA_CHECK(cudaGetLastError());
     return;
   }
   const int k_stride = (path == Path::mma_fp8 && tiles > k_sample_target) ? std::max(1, tiles / k_sample_target) : 1;
   const dim3 grid(heads, tiles);
-  sum_k<path><<<grid, warps * 32, 0, stream>>>(src, order, rows, tiles, 0, k_stride, ops);
+  sum_k<path><<<grid, warps * 32, 0, stream>>>(src, order, tile_valid_mask, rows, tiles, 0, k_stride, ops);
   CUDA_CHECK(cudaGetLastError());
-  reduce_tiles<path><<<heads, head_dim, 0, stream>>>(rows, tiles, 0, k_stride, src.input == Input::centred, ops);
+  reduce_tiles<path><<<heads, head_dim, 0, stream>>>(tile_valid_mask, rows, tiles, 0, k_stride,
+                                                     src.input == Input::centred, ops);
   CUDA_CHECK(cudaGetLastError());
-  quantize_k<path><<<grid, warps * 32, 0, stream>>>(src, order, rows, tiles, 0, ops);
+  quantize_k<path><<<grid, warps * 32, 0, stream>>>(src, order, tile_valid_mask, rows, tiles, 0, ops);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -396,13 +417,14 @@ DenseOperands carve_dense(Path path, void* workspace, int rows, int heads) {
 }
 
 void prepare_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
-                   cudaStream_t stream) {
+                   cudaStream_t stream, const std::uint64_t* tile_valid_mask, bool center_v) {
   switch (path) {
-    case Path::mma_int8_f16: return prepare<Path::mma_int8_f16>(src, order, rows, heads, ops, stream);
-    case Path::mma_fp8: return prepare<Path::mma_fp8>(src, order, rows, heads, ops, stream);
-    case Path::mma_int8: return prepare<Path::mma_int8>(src, order, rows, heads, ops, stream);
+    case Path::mma_int8_f16: return prepare<Path::mma_int8_f16>(src, order, tile_valid_mask, rows, heads, ops, stream);
+    case Path::mma_fp8: return prepare<Path::mma_fp8>(src, order, tile_valid_mask, rows, heads, ops, stream);
+    case Path::mma_int8: return prepare<Path::mma_int8>(src, order, tile_valid_mask, rows, heads, ops, stream);
     case Path::mma_fp4:
-      return prepare_dense_fp4_120a(src, order, rows, heads, ops, k_default_fp4_pv_mode, stream);
+      return prepare_dense_fp4_120a(src, order, rows, heads, ops, k_default_fp4_pv_mode, stream, tile_valid_mask,
+                                    center_v);
   }
 }
 

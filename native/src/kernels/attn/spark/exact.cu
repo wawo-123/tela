@@ -39,12 +39,35 @@ struct ExactParams {
   const std::uint32_t* unrouted;
   const std::int32_t* query_permutation;
   const std::int32_t* order;
+  const float* eff_sink;
   __nv_bfloat16* out;
   __half* split_o;
   float2* split_ml;
   int video_tokens, queries, rows, heads, out_heads, tiles, padded, sink_first, dense_rows, splits;
   float pv_tau;
 };
+
+__global__ void __launch_bounds__(256)
+    compute_eff_sink_int8_kernel(const std::int8_t* __restrict__ q, const float* __restrict__ q_scale,
+                                 const float* __restrict__ k_mean, const float* __restrict__ attn_sinks,
+                                 float* __restrict__ eff_sink, int rows) {
+  const int h = int(blockIdx.y);
+  const int r = int(blockIdx.x) * 8 + (int(threadIdx.x) >> 5);
+  const int lane = int(threadIdx.x) & 31;
+  if (r >= rows) return;
+  const std::size_t row_idx = std::size_t(h) * rows + r;
+  const float sc = q_scale[row_idx];
+  const std::uint32_t w = *reinterpret_cast<const std::uint32_t*>(q + row_idx * head_dim + permute_dim(4 * lane));
+  const float4 km = *reinterpret_cast<const float4*>(k_mean + std::size_t(h) * head_dim + 4 * lane);
+  float dot = (float(static_cast<std::int8_t>(w & 0xffu)) * km.x +
+               float(static_cast<std::int8_t>((w >> 8) & 0xffu)) * km.y +
+               float(static_cast<std::int8_t>((w >> 16) & 0xffu)) * km.z +
+               float(static_cast<std::int8_t>(w >> 24)) * km.w) *
+              sc;
+#pragma unroll
+  for (int o = 16; o; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+  if (lane == 0) eff_sink[row_idx] = attn_sinks[h] * 1.4426950408889634f - dot * k_scale_log2;
+}
 
 __global__ void __launch_bounds__(256) convert_v_to_e4m3(std::int8_t* __restrict__ data, std::size_t n_uint4) {
   const std::size_t stride = std::size_t(gridDim.x) * blockDim.x;
@@ -294,17 +317,15 @@ __device__ __forceinline__ void tile_softmax_pv_int8(const float (&p)[k_score_ti
   const bool need1 = (!is_guarded || has[1]) && (bmax[1] > m_r[1] + pv_tau);
   if (!__any_sync(0xffffffffu, need0 || need1)) return;
 
-  if constexpr (is_guarded) {
-    if (!has[0]) bmax[0] = c_r[0];
-    if (!has[1]) bmax[1] = c_r[1];
-  }
-  const float alpha0 = ptx::ex2(c_r[0] - bmax[0]);
-  const float alpha1 = ptx::ex2(c_r[1] - bmax[1]);
-  c_r[0] = bmax[0], c_r[1] = bmax[1];
-  m_r[0] = fmaxf(m_r[0], bmax[0]);
-  m_r[1] = fmaxf(m_r[1], bmax[1]);
-  const float ref0 = (is_guarded && !has[0]) ? -3.0e38f : (7.99435344f - bmax[0]);
-  const float ref1 = (is_guarded && !has[1]) ? -3.0e38f : (7.99435344f - bmax[1]);
+  const float bm0 = (is_guarded && !has[0]) ? c_r[0] : fmaxf(m_r[0] - 20.0f, bmax[0]);
+  const float bm1 = (is_guarded && !has[1]) ? c_r[1] : fmaxf(m_r[1] - 20.0f, bmax[1]);
+  const float alpha0 = ptx::ex2(c_r[0] - bm0);
+  const float alpha1 = ptx::ex2(c_r[1] - bm1);
+  c_r[0] = bm0, c_r[1] = bm1;
+  m_r[0] = fmaxf(m_r[0], bm0);
+  m_r[1] = fmaxf(m_r[1], bm1);
+  const float ref0 = (is_guarded && !has[0]) ? -3.0e38f : (7.99435344f - bm0);
+  const float ref1 = (is_guarded && !has[1]) ? -3.0e38f : (7.99435344f - bm1);
 
   uint32_t pa[pv_chunks][4];
   uint32_t li[2] = {0, 0};
@@ -509,6 +530,13 @@ __global__ void __launch_bounds__(d_warps * 32, min_blocks) exact_dense_fp8_kern
     o16[nt][0] = o16[nt][1] = 0u;
   }
   float m_r[2] = {k_neg, k_neg}, l_r[2] = {0.f, 0.f};
+  if (pm.eff_sink != nullptr && (!IsSplit || blockIdx.z == 0)) {
+    const int q_r = block_row0 + (tid >> 5) * 16 + (lane >> 2);
+    const int r0 = min(q_r, pm.rows - 1), r1 = min(q_r + 8, pm.rows - 1);
+    m_r[0] = pm.eff_sink[std::size_t(h) * pm.rows + r0];
+    m_r[1] = pm.eff_sink[std::size_t(h) * pm.rows + r1];
+    l_r[0] = l_r[1] = exp2f(8.0f - 2.0f);
+  }
 
   if constexpr (k_half_ring) {
     const uint32_t k_off = ptx::swizzle_xor8(tid >> 3, tid & 7, k_row);
@@ -644,6 +672,12 @@ __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_int8_kernel(const
 #pragma unroll
   for (int nt = 0; nt < out_tiles; ++nt) o_acc[nt][0] = o_acc[nt][1] = o_acc[nt][2] = o_acc[nt][3] = 0.f;
   float m_r[2] = {k_neg, k_neg}, l_r[2] = {0.f, 0.f}, c_r[2] = {k_neg, k_neg};
+  if (pm.eff_sink != nullptr && (!IsSplit || blockIdx.z == 0)) {
+    const int r0 = min(q_row0, pm.rows - 1), r1 = min(q_row0 + 8, pm.rows - 1);
+    m_r[0] = c_r[0] = pm.eff_sink[std::size_t(h) * pm.rows + r0];
+    m_r[1] = c_r[1] = pm.eff_sink[std::size_t(h) * pm.rows + r1];
+    l_r[0] = l_r[1] = exp2f(7.99435344f);
+  }
 
   const uint32_t k_off = ptx::swizzle_xor8(tid >> 3, tid & 7, k_row);
   const uint32_t v_off = tile_bytes + ptx::swizzle64(tid >> 2, tid & 3);
@@ -721,6 +755,13 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_fp8_kernel(const Exac
     o16[nt][0] = o16[nt][1] = 0u;
   }
   float m_r[2] = {k_neg, k_neg}, l_r[2] = {0.f, 0.f};
+  if (pm.eff_sink != nullptr) {
+    const int q_r = q_block * tile + (tid >> 5) * 16 + (lane >> 2);
+    const int r0 = min(q_r, pm.rows - 1), r1 = min(q_r + 8, pm.rows - 1);
+    m_r[0] = pm.eff_sink[std::size_t(h) * pm.rows + r0];
+    m_r[1] = pm.eff_sink[std::size_t(h) * pm.rows + r1];
+    l_r[0] = l_r[1] = exp2f(8.0f - 2.0f);
+  }
 
   const uint32_t k_off = ptx::swizzle_xor8(tid >> 3, tid & 7, k_row);
   const uint32_t v_off = tile_bytes + ptx::swizzle64(tid >> 2, tid & 3);
@@ -846,6 +887,12 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_int8_kernel(const Exa
 #pragma unroll
   for (int nt = 0; nt < out_tiles; ++nt) o_acc[nt][0] = o_acc[nt][1] = o_acc[nt][2] = o_acc[nt][3] = 0.f;
   float m_r[2] = {k_neg, k_neg}, l_r[2] = {0.f, 0.f}, c_r[2] = {k_neg, k_neg};
+  if (pm.eff_sink != nullptr) {
+    const int r0 = min(q_row0, pm.rows - 1), r1 = min(q_row0 + 8, pm.rows - 1);
+    m_r[0] = c_r[0] = pm.eff_sink[std::size_t(h) * pm.rows + r0];
+    m_r[1] = c_r[1] = pm.eff_sink[std::size_t(h) * pm.rows + r1];
+    l_r[0] = l_r[1] = exp2f(7.99435344f);
+  }
 
   const uint32_t k_off = ptx::swizzle_xor8(tid >> 3, tid & 7, k_row);
   const uint32_t v_off = tile_bytes + ptx::swizzle64(tid >> 2, tid & 3);
@@ -1031,26 +1078,34 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
 
 #if !defined(H3_HAVE_SM120_ARCH)
 void run_spark_fp4_120a(const Source&, const Dims&, const std::int32_t*, const std::int32_t*, const std::int32_t*,
-                        const Buffers&, __nv_bfloat16*, Fp4PvMode, cudaStream_t, int) {
+                        const Buffers&, __nv_bfloat16*, Fp4PvMode, cudaStream_t, int, const float*) {
   throw std::runtime_error("mma_fp4 Spark requires a build with Blackwell sm_120/sm_121 support");
 }
 void run_exact_fp4_from_int8_120a(const Dims&, const std::int32_t*, const std::int32_t*, const Buffers&, __nv_bfloat16*,
-                                  Fp4PvMode, cudaStream_t, bool, int) {
+                                  Fp4PvMode, cudaStream_t, bool, int, const float*) {
   throw std::runtime_error("mma_fp4 Spark requires a build with Blackwell sm_120/sm_121 support");
 }
 #endif
 
+void compute_eff_sink_int8(const Dims& dims, const Buffers& b, const float* attn_sinks, cudaStream_t stream) {
+  H3_CHECK(attn_sinks != nullptr && b.eff_sink != nullptr, "compute_eff_sink_int8: null buffer");
+  compute_eff_sink_int8_kernel<<<dim3(div_up(dims.rows, 8), dims.heads), 256, 0, stream>>>(
+      b.q, b.q_scale, b.k_mean, attn_sinks, b.eff_sink, dims.rows);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& b,
-               __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8, int out_heads) {
+               __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8, int out_heads,
+               const float* eff_sink) {
   const int eff_out_heads = out_heads > 0 ? out_heads : dims.heads;
   if (path == Path::mma_fp4) {
     run_exact_fp4_from_int8_120a(dims, query_permutation, order, b, out, k_default_fp4_pv_mode, stream, v_already_fp8,
-                                 eff_out_heads);
+                                 eff_out_heads, eff_sink);
     return;
   }
   const bool use_fp8 = (path == Path::mma_fp8) && ptx::device_has_fp8();
   const ExactParams pm{b.q, b.q_scale, b.k, b.k_scale, b.v_t, b.v_scale, b.keys, b.key_count,
-                       b.summary_k, b.summary_scale, b.summary_v, b.unrouted, query_permutation, order,
+                       b.summary_k, b.summary_scale, b.summary_v, b.unrouted, query_permutation, order, eff_sink,
                        out, nullptr, nullptr, dims.video_tokens, dims.queries, dims.rows, dims.heads, eff_out_heads,
                        dims.tiles, dims.padded, dims.sink_first, 0, 1, k_pv_tau};
   if (use_fp8) dispatch<true>(dims, b, pm, v_already_fp8, stream);

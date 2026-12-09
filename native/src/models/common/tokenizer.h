@@ -22,8 +22,15 @@ struct TokenizerConfig {
   PreTokenizer pre_tokenizer = PreTokenizer::gpt2_bpe;
   bool byte_fallback = false;
   bool add_bos_token = false;
+  bool isolate_cjk = false;
   std::optional<std::int32_t> bos_id;
   std::optional<std::int32_t> eos_id;
+};
+
+struct TokenSpan {
+  std::int32_t id = 0;
+  std::uint32_t byte_begin = 0;
+  std::uint32_t byte_end = 0;
 };
 
 struct StringViewHash {
@@ -60,6 +67,7 @@ class Tokenizer {
   explicit Tokenizer(const std::filesystem::path& path,
                      std::span<const std::pair<std::string_view, std::int32_t>> extra_added = {});
   std::vector<std::int32_t> encode(std::string_view text, std::size_t max_tokens = 0) const;
+  std::vector<TokenSpan> encode_with_offsets(std::string_view text, std::size_t max_tokens = 0) const;
   std::optional<std::int32_t> find_special_id(std::string_view token) const;
   std::int32_t special_id(std::string_view token) const;
   const TokenizerConfig& config() const noexcept { return config_; }
@@ -74,10 +82,15 @@ class Tokenizer {
   void finalize_added(std::unordered_map<std::string, std::int32_t>& added_map,
                       std::span<const std::pair<std::string_view, std::int32_t>> extra_added);
   void populate_byte_ids();
-  void encode_chunk(std::string_view chunk, bool is_first_chunk, std::vector<std::int32_t>& out) const;
-  void encode_gpt2_piece(std::span<const std::uint32_t> cps, std::vector<std::int32_t>& out) const;
-  void encode_sp_piece(std::string_view piece, std::vector<std::int32_t>& out) const;
-  void merge_symbols(std::span<const std::int32_t> symbols, std::vector<std::int32_t>& out) const;
+  void encode_chunk_spans(std::string_view chunk, std::uint32_t base_offset, bool is_first_chunk,
+                          std::vector<TokenSpan>& out) const;
+  void encode_gpt2_piece_spans(std::span<const std::uint32_t> cps,
+                               std::span<const std::pair<std::uint32_t, std::uint32_t>> cp_spans,
+                               std::vector<TokenSpan>& out) const;
+  void encode_sp_piece_spans(std::string_view piece,
+                             std::span<const std::pair<std::uint32_t, std::uint32_t>> byte_spans,
+                             std::vector<TokenSpan>& out) const;
+  void merge_symbol_spans(std::span<const TokenSpan> symbols, std::vector<TokenSpan>& out) const;
 
   TokenizerConfig config_{};
   VocabMap vocab_;

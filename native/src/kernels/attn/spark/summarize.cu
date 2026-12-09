@@ -52,7 +52,7 @@ __global__ void __launch_bounds__(threads)
         packed = pack_bf16x4(x);
         unpack_bf16x4(packed, x);
       } else {
-        packed = l2::load_u32x2_cs(src.k + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane);
+        packed = l2::load_u32x2_cs(src.k + std::size_t(e) * kv_stride_of(src) + h * src.head_stride + 4 * lane);
         unpack_bf16x4(packed, x);
       }
       *reinterpret_cast<uint2*>(smem.bf16 + s * head_dim + 4 * lane) = packed;
@@ -97,7 +97,7 @@ __global__ void __launch_bounds__(threads)
   for (int i = warp; i < len; i += warps) {
     const int e = sc.e_row[i];
     *reinterpret_cast<uint2*>(smem.bf16 + i * head_dim + 4 * lane) =
-        l2::load_u32x2_cs(src.v + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane);
+        l2::load_u32x2_cs(src.v + std::size_t(e) * kv_stride_of(src) + h * src.head_stride + 4 * lane);
   }
   __syncthreads();
 

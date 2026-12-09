@@ -390,10 +390,19 @@ void inspect_pre_rule(const nlohmann::json& pre, TokenizerConfig& cfg, bool& rep
     for (const auto& sub : pre["pretokenizers"]) inspect_pre_rule(sub, cfg, replace_space, prepend_meta);
     return;
   }
-  if (type == "Split" && pre.contains("pattern") && pre["pattern"].is_object() &&
-      pre["pattern"].value("String", std::string{}) == " " &&
-      pre.value("behavior", std::string{}) == "MergedWithPrevious" && !pre.value("invert", false)) {
-    cfg.pre_tokenizer = PreTokenizer::sentencepiece_bpe;
+  if (type == "Split" && pre.contains("pattern") && pre["pattern"].is_object()) {
+    const auto& pat = pre["pattern"];
+    if (pat.value("String", std::string{}) == " " && pre.value("behavior", std::string{}) == "MergedWithPrevious" &&
+        !pre.value("invert", false)) {
+      cfg.pre_tokenizer = PreTokenizer::sentencepiece_bpe;
+    } else if (pat.contains("Regex") && pat["Regex"].is_string()) {
+      const std::string& rx = pat["Regex"].get_ref<const std::string&>();
+      if (rx.find("4e00") != std::string::npos || rx.find("4E00") != std::string::npos ||
+          rx.find("\xE4\xB8\x80") != std::string::npos || rx.find("\\p{Han}") != std::string::npos ||
+          rx.find("\\p{Unified_Ideograph}") != std::string::npos) {
+        cfg.isolate_cjk = true;
+      }
+    }
   } else if (type == "Metaspace") {
     replace_space = true;
     const std::string scheme = pre.value("prepend_scheme", std::string("always"));

@@ -252,7 +252,7 @@ void test_reblock_bytes_bounds() {
     const std::size_t sb = attn::spark_bytes(n, heads);
     check::require(rb > prev, "reblock_bytes strictly increases at n=" + std::to_string(n));
     check::require(rb <= sb, "reblock_bytes <= spark_bytes at n=" + std::to_string(n));
-    check::require(attn::workspace_bytes(attn::Path::mma_int8, n, heads) >= rb,
+    check::require(attn::workspace_bytes(attn::Path::mma_int8, n, heads, 0, 0, attn::Keys::routed) >= rb,
                    "workspace_bytes covers reblock_bytes at n=" + std::to_string(n));
     prev = rb;
   }

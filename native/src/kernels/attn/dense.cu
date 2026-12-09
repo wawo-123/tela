@@ -16,12 +16,13 @@ namespace h3::attn {
 namespace {
 
 constexpr int k_bytes = tile * head_dim;
-constexpr float scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
+constexpr float k_log2e = 1.4426950408889634f;
+constexpr float scale_log2 = 0.08838834764831845f * k_log2e;
 
 using namespace h3::attn::ptx;
 
 struct PvF16 {
-  static constexpr float pv_tau = -11.0f, limit = 32768.f;
+  static constexpr float shift = 0.0f, pv_tau = -11.0f, limit = 32768.f;
   static constexpr int v_bytes = tile * head_dim * 2;
   static constexpr bool has_tile_v = false, has_f16_buf = false;
 
@@ -252,11 +253,15 @@ struct Params {
   Source src;
   const std::int32_t* order;
   DenseOperands ops;
-  int rows, tiles, heads, out_heads;
+  int rows, tiles, heads, kv_heads, out_heads;
   __nv_bfloat16* out;
   float pv_tau;
   float pv_eps;
   bool reverse_kv;
+  const float* attn_sinks;
+  const std::int32_t* tile_offsets;
+  const std::int32_t* tile_keys;
+  bool listed_per_head;
 };
 
 template <bool PairQk>
@@ -399,34 +404,62 @@ __device__ __forceinline__ void reduce_top(float (&top)[2], const float (&qs)[2]
 }
 
 template <int warps>
-__device__ __forceinline__ bool load_q_stage(const Params& p, unsigned char* smem, int h, int row0, int warp, int lane,
-                                             int gid, uint32_t (&qa)[4][4], float (&qs)[2]) {
+__device__ __forceinline__ bool load_q_stage(const Params& p, unsigned char* smem, int h, int kv_h, int row0, int warp,
+                                             int lane, int gid, uint32_t (&qa)[4][4], float (&qs)[2],
+                                             float (&eff_sink)[2]) {
   constexpr int block_rows = warps * 16;
   unsigned char* q8 = smem + warp * 16 * head_dim;
   float* qscale = reinterpret_cast<float*>(smem + block_rows * head_dim) + warp * 16;
+  float* qsink = reinterpret_cast<float*>(smem + block_rows * head_dim) + block_rows + warp * 16;
+  const bool has_sinks = p.attn_sinks != nullptr;
+  const float sink_log2 = has_sinks ? (__ldg(p.attn_sinks + h) * k_log2e) : -INFINITY;
+  float km[4] = {0.f, 0.f, 0.f, 0.f};
+  if (has_sinks && p.src.input != Input::centred) {
+    const float4 km4 = *reinterpret_cast<const float4*>(p.ops.k_mean + kv_h * head_dim + 4 * lane);
+    km[0] = km4.x, km[1] = km4.y, km[2] = km4.z, km[3] = km4.w;
+  }
   bool any_query = false;
   if (p.ops.q) {
+    if (has_sinks && p.src.input != Input::centred) rotate(km, lane);
     for (int i = 0; i < 16; ++i) {
       const int r = row0 + i;
       uint32_t word = 0u;
       float qs_i = -1.f;
+      float dot = 0.f;
       if (r < p.rows) {
         qs_i = p.ops.q_scale[std::size_t(h) * p.rows + r];
         if (qs_i >= 0.f) {
           any_query = true;
           word = *reinterpret_cast<const uint32_t*>(p.ops.q + (std::size_t(h) * p.rows + r) * head_dim + 4 * lane);
+          if (has_sinks) {
+            float qv[4];
+            unpack_s8x4(word, 1.f, qv);
+            dot = qv[0] * km[0] + qv[1] * km[1] + qv[2] * km[2] + qv[3] * km[3];
+#pragma unroll
+            for (int o = 16; o; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+          }
         }
       }
       *reinterpret_cast<uint32_t*>(q8 + swizzle_xor8(i, lane >> 2, head_dim) + 4 * (lane & 3)) = word;
-      if (lane == 0) qscale[i] = qs_i;
+      if (lane == 0) {
+        qscale[i] = qs_i;
+        if (has_sinks) qsink[i] = sink_log2 - dot * qs_i;
+      }
     }
   } else {
     for (int i = 0; i < 16; ++i) {
       const int r = row0 + i, e = r < p.rows ? (p.order ? p.order[std::size_t(h) * p.rows + r] : r) : -1;
       float x[4] = {0.f, 0.f, 0.f, 0.f};
-      if (e >= 0 && e < p.src.queries) {
+      const bool live = e >= 0 && e < p.src.queries;
+      if (live) {
         any_query = true;
         load_head_row(p.src.q, p.src.q_norm, p.src, e, h, lane, x);
+      }
+      float dot = 0.f;
+      if (has_sinks) {
+        dot = x[0] * km[0] + x[1] * km[1] + x[2] * km[2] + x[3] * km[3];
+#pragma unroll
+        for (int o = 16; o; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
       }
       rotate(x, lane);
       float a = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
@@ -435,7 +468,10 @@ __device__ __forceinline__ bool load_q_stage(const Params& p, unsigned char* sme
       const float inv = a > 0.f ? 127.f / a : 0.f;
       *reinterpret_cast<uint32_t*>(q8 + swizzle_xor8(i, lane >> 2, head_dim) + 4 * (lane & 3)) =
           pack_s8x4(x[0] * inv, x[1] * inv, x[2] * inv, x[3] * inv);
-      if (lane == 0) qscale[i] = (e >= 0 && e < p.src.queries) ? a * (scale_log2 / 127.f) : -1.f;
+      if (lane == 0) {
+        qscale[i] = live ? a * (scale_log2 / 127.f) : -1.f;
+        if (has_sinks) qsink[i] = sink_log2 - dot * scale_log2;
+      }
     }
   }
   __syncwarp();
@@ -444,6 +480,8 @@ __device__ __forceinline__ bool load_q_stage(const Params& p, unsigned char* sme
   for (int kc = 0; kc < 4; ++kc) ldsm4(qa[kc], to_smem(q8) + swizzle_xor8(row, 2 * kc + (lane >> 4), head_dim));
   qs[0] = qscale[gid];
   qs[1] = qscale[gid + 8];
+  eff_sink[0] = has_sinks ? qsink[gid] : -INFINITY;
+  eff_sink[1] = has_sinks ? qsink[gid + 8] : -INFINITY;
   return __syncthreads_or(any_query);
 }
 
@@ -456,53 +494,73 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
   extern __shared__ __align__(128) unsigned char smem[];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, t4 = lane & 3;
   const int h = blockIdx.y, row0 = blockIdx.x * block_rows + warp * 16;
+  const int kv_h_init = (p.kv_heads < p.heads) ? (h / (p.heads / p.kv_heads)) : h;
   const uint32_t base = to_smem(smem);
 
   h3::kernels::pdl_wait();
 
   uint32_t qa[4][4];
-  float qs[2];
-  if (!load_q_stage<warps>(p, smem, h, row0, warp, lane, gid, qa, qs)) return;
+  float qs[2], eff_sink[2];
+  if (!load_q_stage<warps>(p, smem, h, kv_h_init, row0, warp, lane, gid, qa, qs, eff_sink)) return;
   const unsigned live_q = (qs[0] >= 0.f ? 1u : 0u) | (qs[1] >= 0.f ? 2u : 0u);
   qs[0] = fmaxf(qs[0], 0.f);
   qs[1] = fmaxf(qs[1], 0.f);
 
-  const char* kg = reinterpret_cast<const char*>(p.ops.k) + std::size_t(h) * p.tiles * k_bytes;
-  const char* vg = static_cast<const char*>(p.ops.v) + std::size_t(h) * p.tiles * Pv::v_bytes;
-  const float2* ksg = p.ops.k_scale + std::size_t(h) * p.tiles * tile;
-  const float* vpg = Pv::has_tile_v ? p.ops.v_peak + std::size_t(h) * p.tiles * head_dim : nullptr;
+  const char* kg = reinterpret_cast<const char*>(p.ops.k) + std::size_t(kv_h_init) * p.tiles * k_bytes;
+  const char* vg = static_cast<const char*>(p.ops.v) + std::size_t(kv_h_init) * p.tiles * Pv::v_bytes;
+  const float2* ksg = p.ops.k_scale + std::size_t(kv_h_init) * p.tiles * tile;
+  const float* vpg = Pv::has_tile_v ? p.ops.v_peak + std::size_t(kv_h_init) * p.tiles * head_dim : nullptr;
+
+  int list_begin = 0, list_count = p.tiles;
+  if constexpr (warps <= 8) {
+    if (p.tile_offsets != nullptr) {
+      const int q_tiles = (p.rows + block_rows - 1) / block_rows;
+      const std::int32_t* h_offs =
+          p.listed_per_head ? (p.tile_offsets + std::size_t(h) * (q_tiles + 1)) : p.tile_offsets;
+      list_begin = __ldg(h_offs + blockIdx.x);
+      list_count = __ldg(h_offs + blockIdx.x + 1) - list_begin;
+    }
+  }
+  auto kv_tile_of = [&](int j) {
+    if constexpr (warps <= 8) {
+      if (p.tile_offsets != nullptr) return __ldg(p.tile_keys + list_begin + j);
+    }
+    return p.reverse_kv ? (p.tiles - 1 - j) : j;
+  };
 
   static_assert(threads % 128 == 0, "the copy offsets assume a multiple of 128 threads");
   const uint32_t kdst = swizzle_xor8(tid >> 3, tid & 7, head_dim), vdst = k_bytes + Pv::v_dst(tid);
-  const std::ptrdiff_t start_tile = p.reverse_kv ? (p.tiles - 1) : 0;
-  const std::ptrdiff_t step_dir = p.reverse_kv ? -1 : 1;
-  const char* ksrc = kg + start_tile * k_bytes + 16 * tid;
-  const char* vsrc = vg + start_tile * Pv::v_bytes + 16 * tid;
-  ksg += start_tile * tile;
-  if constexpr (Pv::has_tile_v) vpg += start_tile * head_dim;
-  auto issue = [&](int slot) {
+  auto issue = [&](int slot, int tile_idx) {
     constexpr int kc = k_bytes / 16, vc = Pv::v_bytes / 16;
     const uint32_t st = base + slot * S::stage;
+    const char* ksrc = kg + std::size_t(tile_idx) * k_bytes + 16 * tid;
+    const char* vsrc = vg + std::size_t(tile_idx) * Pv::v_bytes + 16 * tid;
 #pragma unroll
     for (int n = 0; n < (kc + threads - 1) / threads; ++n)
       if (kc % threads == 0 || tid + n * threads < kc) cp_async16(st + kdst + 16 * threads * n, ksrc + 16 * threads * n);
 #pragma unroll
     for (int n = 0; n < (vc + threads - 1) / threads; ++n)
       if (vc % threads == 0 || tid + n * threads < vc) cp_async16(st + vdst + 16 * threads * n, vsrc + 16 * threads * n);
-    if (tid < tile * 8 / 16) cp_async16(base + S::scales + slot * S::per_stage + 16 * tid, ksg + 2 * tid);
+    if (tid < tile * 8 / 16)
+      cp_async16(base + S::scales + slot * S::per_stage + 16 * tid, ksg + std::size_t(tile_idx) * tile + 2 * tid);
     if constexpr (Pv::has_tile_v)
-      if (tid >= 32 && tid < 64) cp_async16(base + S::scales + slot * S::per_stage + tile * 8 + 16 * (tid - 32), vpg + 4 * (tid - 32));
-    ksrc += step_dir * k_bytes, vsrc += step_dir * Pv::v_bytes, ksg += step_dir * tile;
-    if constexpr (Pv::has_tile_v) vpg += step_dir * head_dim;
+      if (tid >= 32 && tid < 64)
+        cp_async16(base + S::scales + slot * S::per_stage + tile * 8 + 16 * (tid - 32),
+                   vpg + std::size_t(tile_idx) * head_dim + 4 * (tid - 32));
   };
 
 #pragma unroll
   for (int j = 0; j < stages - 1; ++j) {
-    if (j < p.tiles) issue(j);
+    if (j < list_count) issue(j, kv_tile_of(j));
     cp_commit();
   }
 
   float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+  if (p.attn_sinks != nullptr) {
+    const float init_l = exp2f(Pv::shift - 2.0f);
+    if (live_q & 1u) m[0] = eff_sink[0], l[0] = init_l;
+    if (live_q & 2u) m[1] = eff_sink[1], l[1] = init_l;
+  }
 
   if constexpr (k_fp8) {
     float o[16][4];
@@ -516,12 +574,12 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
     int slot = 0, next = stages - 1;
     (void)slot;
     (void)next;
-    for (int j = 0; j < p.tiles; ++j) {
+    for (int j = 0; j < list_count; ++j) {
       const int cur_slot = (stages == 2) ? (j & 1) : slot;
       const int nxt_slot = (stages == 2) ? (cur_slot ^ 1) : next;
       cp_wait<stages - 2>();
       __syncthreads();
-      if (j + stages - 1 < p.tiles) issue(nxt_slot);
+      if (j + stages - 1 < list_count) issue(nxt_slot, kv_tile_of(j + stages - 1));
       cp_commit();
       if constexpr (stages != 2) {
         slot = slot + 1 == stages ? 0 : slot + 1;
@@ -557,18 +615,19 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
     cp_wait<0>();
     if (acc_n > 0) flush_f16(o16, o);
     h3::kernels::pdl_launch_dependents();
-    store_dense_output<false, false>(o, l, row0, gid, t4, h, p.rows, p.src.queries, p.out_heads, p.order, p.out,
-                                     [&](int d) { return PvFp8::v_scale2(p.ops, h, d); });
+    const int kv_h_ep = (p.kv_heads < p.heads) ? (h / (p.heads / p.kv_heads)) : h;
+    store_dense_output<true, false>(o, l, row0, gid, t4, h, p.rows, p.src.queries, p.out_heads, p.order, p.out,
+                                    [&](int d) { return PvFp8::v_scale2(p.ops, kv_h_ep, d); });
   } else {
     float o[16][4];
 #pragma unroll
     for (int nt = 0; nt < 16; ++nt) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.f;
-    float c[2] = {-INFINITY, -INFINITY};
+    float c[2] = {m[0], m[1]};
     int slot = 0, next = stages - 1;
-    for (int j = 0; j < p.tiles; ++j) {
+    for (int j = 0; j < list_count; ++j) {
       cp_wait<stages - 2>();
       __syncthreads();
-      if (j + stages - 1 < p.tiles) issue(next);
+      if (j + stages - 1 < list_count) issue(next, kv_tile_of(j + stages - 1));
       cp_commit();
       next = next + 1 == stages ? 0 : next + 1;
       const uint32_t kt = base + slot * S::stage;
@@ -618,8 +677,9 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
     }
     cp_wait<0>();
     h3::kernels::pdl_launch_dependents();
-    store_dense_output<false, false>(o, l, row0, gid, t4, h, p.rows, p.src.queries, p.out_heads, p.order, p.out,
-                                     [&](int d) { return Pv::v_scale2(p.ops, h, d); });
+    const int kv_h_ep = (p.kv_heads < p.heads) ? (h / (p.heads / p.kv_heads)) : h;
+    store_dense_output<true, false>(o, l, row0, gid, t4, h, p.rows, p.src.queries, p.out_heads, p.order, p.out,
+                                    [&](int d) { return Pv::v_scale2(p.ops, kv_h_ep, d); });
   }
 }
 
@@ -635,12 +695,15 @@ void launch(const Params& p, cudaStream_t stream) {
 }
 
 #if !defined(H3_HAVE_SM120_ARCH)
-Shape pick_fp4_shape_120a(const Device&, Fp4PvMode) { return Shape{8, 3}; }
-void prepare_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const DenseOperands&, Fp4PvMode, cudaStream_t) {
+Shape pick_fp4_shape_120a(const Device&, Fp4PvMode, int listed_q_tile_rows) {
+  return listed_q_tile_rows > 0 ? Shape{listed_q_tile_rows / 16, 3} : Shape{8, 3};
+}
+void prepare_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const DenseOperands&, Fp4PvMode, cudaStream_t,
+                            const std::uint64_t*, bool) {
   throw std::runtime_error("mma_fp4 requires a build with Blackwell sm_120/sm_121 support");
 }
 void run_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const DenseOperands&, Shape, Fp4PvMode,
-                        __nv_bfloat16*, cudaStream_t, int, int) {
+                        __nv_bfloat16*, cudaStream_t, int, int, const DenseExtra&) {
   throw std::runtime_error("mma_fp4 requires a build with Blackwell sm_120/sm_121 support");
 }
 void repack_dense_int8_to_fp4_120a(const DenseOperands&, int, int, cudaStream_t) {
@@ -648,7 +711,21 @@ void repack_dense_int8_to_fp4_120a(const DenseOperands&, int, int, cudaStream_t)
 }
 #endif
 
-Shape pick_shape(Path path, const Device& device) {
+Shape pick_shape(Path path, const Device& device, int listed_q_tile_rows) {
+  if (listed_q_tile_rows > 0) {
+    const int w = listed_q_tile_rows / 16;
+    switch (path) {
+      case Path::mma_int8_f16:
+        return device.smem_per_sm >= Smem<PvF16, 3>::bytes + 1024 ? Shape{w, 3} : Shape{w, 2};
+      case Path::mma_fp8:
+        return device.smem_per_sm >= Smem<PvFp8, 3>::bytes + 1024 ? Shape{w, 3} : Shape{w, 2};
+      case Path::mma_int8:
+        return device.smem_per_sm >= Smem<PvInt8, 3>::bytes + 1024 ? Shape{w, 3} : Shape{w, 2};
+      case Path::mma_fp4:
+        return pick_fp4_shape_120a(device, k_default_fp4_pv_mode, listed_q_tile_rows);
+    }
+    return Shape{w, 3};
+  }
   switch (path) {
     case Path::mma_int8_f16:
       return device.smem_per_sm >= Smem<PvF16, 3>::bytes + 1024 ? Shape{12, 3} : Shape{12, 2};
@@ -657,7 +734,7 @@ Shape pick_shape(Path path, const Device& device) {
     case Path::mma_int8:
       return device.smem_per_sm >= Smem<PvInt8, 3>::bytes + 1024 ? Shape{12, 3} : Shape{12, 2};
     case Path::mma_fp4:
-      return pick_fp4_shape_120a(device, k_default_fp4_pv_mode);
+      return pick_fp4_shape_120a(device, k_default_fp4_pv_mode, 0);
   }
   return Shape{8, 3};
 }
@@ -665,9 +742,7 @@ Shape pick_shape(Path path, const Device& device) {
 template <class Pv>
 void dispatch(const Params& p, Shape shape, cudaStream_t stream) {
   switch (shape.warps * 10 + shape.stages) {
-    case 42:
-      if constexpr (!std::is_same_v<Pv, PvF16>) return launch<Pv, 4, 2>(p, stream);
-      break;
+    case 42: return launch<Pv, 4, 2>(p, stream);
     case 43: return launch<Pv, 4, 3>(p, stream);
     case 82: return launch<Pv, 8, 2>(p, stream);
     case 83: return launch<Pv, 8, 3>(p, stream);
@@ -683,12 +758,30 @@ void dispatch(const Params& p, Shape shape, cudaStream_t stream) {
 }
 
 void run_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
-               Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads, int kv_rows) {
+               Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads, int kv_rows,
+               const DenseExtra& extra) {
   const int eff_out_heads = out_heads > 0 ? out_heads : heads;
   const int eff_kv = kv_rows > 0 ? kv_rows : rows;
+  const int eff_kv_heads = extra.kv_heads > 0 ? extra.kv_heads : heads;
+  H3_CHECK(eff_kv_heads > 0 && (heads % eff_kv_heads) == 0, "run_dense: heads must be divisible by kv_heads");
   auto make_params = [&](float pv_tau) {
     const float pv_eps = pv_tau > -120.f ? std::exp2(pv_tau) : 0.f;
-    return Params{src, order, ops, rows, div_up(eff_kv, tile), heads, eff_out_heads, out, pv_tau, pv_eps, true};
+    return Params{src,
+                  order,
+                  ops,
+                  rows,
+                  div_up(eff_kv, tile),
+                  heads,
+                  eff_kv_heads,
+                  eff_out_heads,
+                  out,
+                  pv_tau,
+                  pv_eps,
+                  true,
+                  extra.attn_sinks,
+                  extra.tile_offsets,
+                  extra.tile_keys,
+                  extra.listed_per_head};
   };
   switch (path) {
     case Path::mma_int8_f16: return dispatch<PvF16>(make_params(PvF16::pv_tau), shape, stream);
@@ -696,7 +789,7 @@ void run_dense(Path path, const Source& src, const std::int32_t* order, int rows
     case Path::mma_int8: return dispatch<PvInt8>(make_params(PvInt8::pv_tau), shape, stream);
     case Path::mma_fp4:
       return run_dense_fp4_120a(src, order, rows, heads, ops, shape, k_default_fp4_pv_mode, out, stream, eff_out_heads,
-                                eff_kv);
+                                eff_kv, extra);
   }
 }
 

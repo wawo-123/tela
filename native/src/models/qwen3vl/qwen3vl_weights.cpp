@@ -1759,6 +1759,8 @@ bool is_qwen3vl_checkpoint(const Safetensors& checkpoint) {
   if (!prefix) return false;
   const std::string lm(lm_root_of(*prefix));
   if (!checkpoint.has(lm + "embed_tokens.weight")) return false;
+  if (checkpoint.has(lm + "layers.0.linear_attn.A_log") || checkpoint.has(lm + "layers.0.linear_attn.in_proj_qkv.weight") ||
+      checkpoint.has(lm + "layers.0.linear_attn.in_proj_qkv.packed")) return false;
   return checkpoint.has("visual.patch_embed.proj.weight") ||
          checkpoint.has("model.visual.patch_embed.proj.weight") ||
          checkpoint.has(lm + "layers.0.self_attn.q_proj.weight") ||

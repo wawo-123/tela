@@ -25,12 +25,13 @@ __device__ __forceinline__ float snake_inv_alpha(float a) {
   return fmaf(r, fmaf(-d, r, 1.f), r);
 }
 
-__device__ __forceinline__ float snake_op(float x, float a) {
-  return fmaf(sin_sq_fast(a * x), snake_inv_alpha(a), x);
+__device__ __forceinline__ float snake_op(float x, float a, float inv_b) {
+  return fmaf(sin_sq_fast(a * x), inv_b, x);
 }
 
+template <bool HasInvBeta>
 __global__ void __launch_bounds__(k_block, 4)
-snake1d_vec4_rows4_kernel(Seq1d x, const float* __restrict__ alpha, Seq1d y) {
+snake1d_vec4_rows4_kernel(Seq1d x, const float* __restrict__ alpha, const float* __restrict__ inv_beta, Seq1d y) {
   const int vcols = x.cols >> 2;
   const int rows_per_cta = k_block / vcols;
   const int vc = int(threadIdx.x) % vcols;
@@ -39,12 +40,17 @@ snake1d_vec4_rows4_kernel(Seq1d x, const float* __restrict__ alpha, Seq1d y) {
   if (base_r >= x.rows) return;
   const int s = int(blockIdx.y);
   const float4 a = __ldg(reinterpret_cast<const float4*>(alpha) + vc);
-  const float4 ia = make_float4(snake_inv_alpha(a.x), snake_inv_alpha(a.y), snake_inv_alpha(a.z), snake_inv_alpha(a.w));
+  float4 ia;
+  if constexpr (HasInvBeta) {
+    ia = __ldg(reinterpret_cast<const float4*>(inv_beta) + vc);
+  } else {
+    ia = make_float4(snake_inv_alpha(a.x), snake_inv_alpha(a.y), snake_inv_alpha(a.z), snake_inv_alpha(a.w));
+  }
   const auto* xs = reinterpret_cast<const float4*>(seq1d_at(x, s));
   auto* ys = reinterpret_cast<float4*>(seq1d_at(y, s));
   auto apply = [&](const float4& v) -> float4 {
-    return make_float4(fmaf(sin_sq_fast(a.x * v.x), ia.x, v.x), fmaf(sin_sq_fast(a.y * v.y), ia.y, v.y),
-                       fmaf(sin_sq_fast(a.z * v.z), ia.z, v.z), fmaf(sin_sq_fast(a.w * v.w), ia.w, v.w));
+    return make_float4(snake_op(v.x, a.x, ia.x), snake_op(v.y, a.y, ia.y), snake_op(v.z, a.z, ia.z),
+                       snake_op(v.w, a.w, ia.w));
   };
 #pragma unroll
   for (int p = 0; p < 2; ++p) {
@@ -60,8 +66,9 @@ snake1d_vec4_rows4_kernel(Seq1d x, const float* __restrict__ alpha, Seq1d y) {
   }
 }
 
+template <bool HasInvBeta>
 __global__ void __launch_bounds__(k_block, 4)
-snake1d_vec4_kernel(Seq1d x, const float* __restrict__ alpha, Seq1d y) {
+snake1d_vec4_kernel(Seq1d x, const float* __restrict__ alpha, const float* __restrict__ inv_beta, Seq1d y) {
   const int vcols = x.cols >> 2;
   const std::size_t total = std::size_t(x.rows) * std::size_t(vcols);
   const std::size_t vi = std::size_t(blockIdx.x) * k_block + threadIdx.x;
@@ -70,19 +77,29 @@ snake1d_vec4_kernel(Seq1d x, const float* __restrict__ alpha, Seq1d y) {
   const int vc = int(vi % std::size_t(vcols));
   const float4 v = l2::load_f32x4_cs(seq1d_at(x, s) + vi * 4u);
   const float4 a = __ldg(reinterpret_cast<const float4*>(alpha) + vc);
-  const float4 out = make_float4(snake_op(v.x, a.x), snake_op(v.y, a.y), snake_op(v.z, a.z), snake_op(v.w, a.w));
+  float4 ia;
+  if constexpr (HasInvBeta) {
+    ia = __ldg(reinterpret_cast<const float4*>(inv_beta) + vc);
+  } else {
+    ia = make_float4(snake_inv_alpha(a.x), snake_inv_alpha(a.y), snake_inv_alpha(a.z), snake_inv_alpha(a.w));
+  }
+  const float4 out = make_float4(snake_op(v.x, a.x, ia.x), snake_op(v.y, a.y, ia.y), snake_op(v.z, a.z, ia.z),
+                                 snake_op(v.w, a.w, ia.w));
   l2::store_f32x4_cs(seq1d_at(y, s) + vi * 4u, out);
 }
 
+template <bool HasInvBeta>
 __global__ void __launch_bounds__(k_block)
-snake1d_scalar_kernel(Seq1d x, const float* __restrict__ alpha, Seq1d y) {
+snake1d_scalar_kernel(Seq1d x, const float* __restrict__ alpha, const float* __restrict__ inv_beta, Seq1d y) {
   const std::size_t row_elems = std::size_t(x.rows) * std::size_t(x.cols);
   const std::size_t i = std::size_t(blockIdx.x) * k_block + threadIdx.x;
   if (i >= row_elems) return;
   const int s = int(blockIdx.y);
   const int c = int(i % std::size_t(x.cols));
   const int r = int(i / std::size_t(x.cols));
-  seq1d_at(y, s, r)[c] = snake_op(seq1d_at(x, s, r)[c], alpha[c]);
+  const float a = alpha[c];
+  const float ia = HasInvBeta ? inv_beta[c] : snake_inv_alpha(a);
+  seq1d_at(y, s, r)[c] = snake_op(seq1d_at(x, s, r)[c], a, ia);
 }
 
 __global__ void __launch_bounds__(k_block, 4)
@@ -203,24 +220,29 @@ void zero_seq1d_halos(const Seq1d& seq, cudaStream_t stream) {
   }
 }
 
-void snake1d(const Seq1d& x, const float* alpha, const Seq1d& y, cudaStream_t stream) {
+void snake1d(const Seq1d& x, const float* alpha, const Seq1d& y, cudaStream_t stream, const float* inv_beta) {
   H3_CHECK(x.data != nullptr && alpha != nullptr && y.data != nullptr, "snake1d: null pointer");
   H3_CHECK(x.rows > 0 && x.cols > 0 && x.streams > 0, "snake1d: invalid shape");
   H3_CHECK(x.rows == y.rows && x.cols == y.cols && x.streams == y.streams, "snake1d: shape mismatch");
-  if ((x.cols & 3) == 0 && is_aligned16(x.at(0)) && is_aligned16(y.at(0)) && is_aligned16(alpha)) {
-    const int vcols = x.cols >> 2;
-    if (vcols > 0 && (k_block % vcols) == 0) {
-      const int rows_per_cta = (k_block / vcols) * 4;
-      const dim3 grid(blocks_for(std::size_t(x.rows), rows_per_cta), unsigned(x.streams));
-      snake1d_vec4_rows4_kernel<<<grid, k_block, 0, stream>>>(x, alpha, y);
+  const bool vec4_ok = (x.cols & 3) == 0 && is_aligned16(x.at(0)) && is_aligned16(y.at(0)) && is_aligned16(alpha) &&
+                       (inv_beta == nullptr || is_aligned16(inv_beta));
+  dispatch_bool(inv_beta != nullptr, [&](auto has_ib) {
+    constexpr bool k_has_ib = decltype(has_ib)::value;
+    if (vec4_ok) {
+      const int vcols = x.cols >> 2;
+      if (vcols > 0 && (k_block % vcols) == 0) {
+        const int rows_per_cta = (k_block / vcols) * 4;
+        const dim3 grid(blocks_for(std::size_t(x.rows), rows_per_cta), unsigned(x.streams));
+        snake1d_vec4_rows4_kernel<k_has_ib><<<grid, k_block, 0, stream>>>(x, alpha, inv_beta, y);
+      } else {
+        const dim3 grid(blocks_for(std::size_t(x.rows) * std::size_t(vcols), k_block), unsigned(x.streams));
+        snake1d_vec4_kernel<k_has_ib><<<grid, k_block, 0, stream>>>(x, alpha, inv_beta, y);
+      }
     } else {
-      const dim3 grid(blocks_for(std::size_t(x.rows) * std::size_t(vcols), k_block), unsigned(x.streams));
-      snake1d_vec4_kernel<<<grid, k_block, 0, stream>>>(x, alpha, y);
+      const dim3 grid(blocks_for(std::size_t(x.rows) * std::size_t(x.cols), k_block), unsigned(x.streams));
+      snake1d_scalar_kernel<k_has_ib><<<grid, k_block, 0, stream>>>(x, alpha, inv_beta, y);
     }
-  } else {
-    const dim3 grid(blocks_for(std::size_t(x.rows) * std::size_t(x.cols), k_block), unsigned(x.streams));
-    snake1d_scalar_kernel<<<grid, k_block, 0, stream>>>(x, alpha, y);
-  }
+  });
   CUDA_CHECK(cudaGetLastError());
 }
 

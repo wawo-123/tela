@@ -72,6 +72,7 @@ Buffers carve(void* workspace, const Dims& dims) {
   Buffers b;
   b.q = reinterpret_cast<std::int8_t*>(take(rows * heads * head_dim));
   b.q_scale = reinterpret_cast<float*>(take(rows * heads * 4));
+  b.eff_sink = reinterpret_cast<float*>(take(rows * heads * 4));
   b.k = reinterpret_cast<std::int8_t*>(take(heads * rows_p * head_dim));
   b.k_scale = reinterpret_cast<float2*>(take(heads * rows_p * 8));
   b.v_scale = reinterpret_cast<float*>(take(heads * head_dim * 4));
@@ -102,7 +103,8 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
   const Dims dims = validate(src, a);
   const Buffers b = carve(workspace, dims);
   if (path == Path::mma_fp4) {
-    run_spark_fp4_120a(src, dims, a.query_permutation, a.key_permutation, order, b, out, k_default_fp4_pv_mode, stream);
+    run_spark_fp4_120a(src, dims, a.query_permutation, a.key_permutation, order, b, out, k_default_fp4_pv_mode, stream,
+                       0, a.attn_sinks);
     return;
   }
   const bool is_fp8_v = (path == Path::mma_fp8) && ptx::device_has_fp8();
@@ -114,8 +116,10 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
     quantize(src, dims, a.query_permutation, a.key_permutation, order, b, stream);
     quantize_and_summarize_kv(src, dims, a.key_permutation, order, b, stream, is_fp8_v, false);
   }
+  if (a.attn_sinks != nullptr) compute_eff_sink_int8(dims, b, a.attn_sinks, stream);
   route(dims, b, stream);
-  run_exact(dims, a.query_permutation, order, b, out, path, stream, is_fp8_v);
+  run_exact(dims, a.query_permutation, order, b, out, path, stream, is_fp8_v, 0,
+            a.attn_sinks != nullptr ? b.eff_sink : nullptr);
 }
 
 void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t* order, void* workspace, __nv_bfloat16* out,

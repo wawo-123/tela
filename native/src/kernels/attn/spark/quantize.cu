@@ -25,8 +25,8 @@ __global__ void __launch_bounds__(gather_threads)
     float sum = 0.f, peak = 0.f;
     for (int i = 0; i < len; ++i) {
       const long long e = map_row(t0 + i, key_permutation, order, rows, video_tokens, h);
-      sum += __bfloat162float(src.k[e * src.row_stride + h * src.head_stride + tid]);
-      peak = fmaxf(peak, fabsf(__bfloat162float(src.v[e * src.row_stride + h * src.head_stride + tid])));
+      sum += __bfloat162float(src.k[e * kv_stride_of(src) + h * src.head_stride + tid]);
+      peak = fmaxf(peak, fabsf(__bfloat162float(src.v[e * kv_stride_of(src) + h * src.head_stride + tid])));
     }
     pool_mean[(std::size_t(h) * padded + n) * head_dim + tid] = sum / static_cast<float>(len);
     if (peak > v_scale[h * head_dim + tid])
@@ -42,7 +42,7 @@ __global__ void __launch_bounds__(gather_threads)
       load_head_row(src.k, src.k_norm, src, e, h, lane, x);
       *reinterpret_cast<uint2*>(staged_k + i * head_dim + 4 * lane) = pack_bf16x4(x);
       float v[4];
-      unpack_bf16x4(l2::load_u32x2_cs(src.v + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane), v);
+      unpack_bf16x4(l2::load_u32x2_cs(src.v + std::size_t(e) * kv_stride_of(src) + h * src.head_stride + 4 * lane), v);
 #pragma unroll
       for (int c = 0; c < 4; ++c) top[c] = fmaxf(top[c], fabsf(v[c]));
     }
@@ -179,7 +179,7 @@ __global__ void __launch_bounds__(gather_threads)
 
     float v[4];
     unpack_bf16x4(
-        l2::load_u32x2_cs(src.v + std::size_t(t0 + t) * src.row_stride + h * src.head_stride + 4 * lane), v);
+        l2::load_u32x2_cs(src.v + std::size_t(t0 + t) * kv_stride_of(src) + h * src.head_stride + 4 * lane), v);
 #pragma unroll
     for (int c = 0; c < 4; ++c) top[c] = fmaxf(top[c], fabsf(v[c]));
 
@@ -190,7 +190,7 @@ __global__ void __launch_bounds__(gather_threads)
         unpack_bf16x4(pack_bf16x4(kx), kx);
       } else {
         unpack_bf16x4(
-            l2::load_u32x2_cs(src.k + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane),
+            l2::load_u32x2_cs(src.k + std::size_t(e) * kv_stride_of(src) + h * src.head_stride + 4 * lane),
             kx);
       }
 #pragma unroll

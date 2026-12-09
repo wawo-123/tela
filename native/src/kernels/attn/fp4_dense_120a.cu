@@ -31,6 +31,7 @@ constexpr int k_vt4_stride = (tile / 8) + 1;
 constexpr int k_sample_target = 31;
 constexpr float k_fp8_v_max = 0.98f;
 constexpr float k_pv_tau = -11.0f;
+constexpr float k_log2e = 1.4426950408889634f;
 
 template <Fp4PvMode PvMode>
 struct Fp4Traits;
@@ -76,9 +77,9 @@ struct Fp4Smem {
 
 template <Fp4PvMode PvMode, int Warps, int Stages>
 constexpr int fp4_smem_bytes =
-    Fp4Smem<PvMode, Stages>::kv_bytes > (Warps * 16 * (k_row_bytes + 12) + 128)
+    Fp4Smem<PvMode, Stages>::kv_bytes > (Warps * 16 * (k_row_bytes + 16) + 128)
         ? Fp4Smem<PvMode, Stages>::kv_bytes
-        : (Warps * 16 * (k_row_bytes + 12) + 128);
+        : (Warps * 16 * (k_row_bytes + 16) + 128);
 
 template <Fp4PvMode PvMode, int Warps, int Stages>
 constexpr int fp4_min_ctas =
@@ -91,19 +92,20 @@ __device__ __forceinline__ void load_v_row(const Source& src, int e, int h, int 
 }
 
 __global__ void __launch_bounds__(k_prep_threads, 4)
-    sum_kv_fp4_kernel(const Source src, const std::int32_t* order, int rows, int tiles, int k_stride,
-                      DenseOperands ops, float* v_sum_tiles) {
+    sum_kv_fp4_kernel(const Source src, const std::int32_t* order, const std::uint64_t* tile_valid_mask, int rows,
+                      int tiles, int k_stride, DenseOperands ops, float* v_sum_tiles) {
   const int h = blockIdx.x, t = blockIdx.y;
   h3::kernels::pdl_wait();
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const std::uint64_t mask = tile_mask_of(tile_valid_mask, t, rows);
   const bool do_k = (src.input != Input::centred) && (k_stride <= 1 || (t % k_stride == 0));
   __shared__ float part[4][head_dim];
   float k_acc[4] = {0.f, 0.f, 0.f, 0.f};
   float v_acc[4] = {0.f, 0.f, 0.f, 0.f};
   float v_top[4] = {0.f, 0.f, 0.f, 0.f};
   for (int i = 0; i < k_rows_per_warp; ++i) {
-    const int r = t * tile + warp * k_rows_per_warp + i;
-    if (r < rows) {
+    const int key = warp * k_rows_per_warp + i, r = t * tile + key;
+    if ((mask >> key) & 1ull) {
       const int e = order ? order[std::size_t(h) * rows + r] : r;
       if (do_k) {
         float x[4];
@@ -167,8 +169,8 @@ __global__ void __launch_bounds__(k_prep_threads, 4)
 
 template <Fp4PvMode PvMode>
 __global__ void __launch_bounds__(head_dim)
-    reduce_kv_fp4_kernel(int rows, int tiles, int k_stride, bool is_centred, DenseOperands ops,
-                         const float* v_sum_tiles) {
+    reduce_kv_fp4_kernel(const std::uint64_t* tile_valid_mask, int rows, int tiles, int k_stride, bool is_centred,
+                         bool center_v, DenseOperands ops, const float* v_sum_tiles) {
   h3::kernels::pdl_wait();
   const int h = blockIdx.x, d = threadIdx.x;
   float ksum = 0.f;
@@ -177,18 +179,22 @@ __global__ void __launch_bounds__(head_dim)
     const int step = k_stride > 1 ? k_stride : 1;
     for (int t = 0; t < tiles; t += step) {
       ksum += ops.k_sum[(std::size_t(h) * tiles + t) * head_dim + d];
-      sampled_rows += min(tile, rows - t * tile);
+      sampled_rows += __popcll(tile_mask_of(tile_valid_mask, t, rows));
     }
   }
   float vmost = 0.f, vsum = 0.f;
+  int v_valid_rows = 0;
   for (int t = 0; t < tiles; ++t) {
     const std::size_t idx = (std::size_t(h) * tiles + t) * head_dim + d;
     vmost = fmaxf(vmost, ops.v_peak[idx]);
-    if constexpr (PvMode == Fp4PvMode::fp4) vsum += v_sum_tiles[idx];
+    if constexpr (PvMode == Fp4PvMode::fp4) {
+      vsum += v_sum_tiles[idx];
+      v_valid_rows += __popcll(tile_mask_of(tile_valid_mask, t, rows));
+    }
   }
   ops.k_mean[h * head_dim + d] = (is_centred || sampled_rows == 0) ? 0.f : ksum / float(sampled_rows);
   if constexpr (PvMode == Fp4PvMode::fp4) {
-    ops.v_mean[h * head_dim + d] = rows > 0 ? vsum / float(rows) : 0.f;
+    ops.v_mean[h * head_dim + d] = (center_v && v_valid_rows > 0) ? vsum / float(v_valid_rows) : 0.f;
     ops.v_scale[h * head_dim + d] = vmost > 0.f ? fmaxf((vmost * 2.0f) / k_s2_denom, 1e-12f) : 1.f;
   } else {
     ops.v_scale[h * head_dim + d] = vmost > 0.f ? vmost / k_fp8_v_max : 1.f;
@@ -198,7 +204,8 @@ __global__ void __launch_bounds__(head_dim)
 
 template <Fp4PvMode PvMode>
 __global__ void __launch_bounds__(k_prep_threads, 4)
-    quantize_kv_fp4_kernel(const Source src, const std::int32_t* order, int rows, int tiles, DenseOperands ops) {
+    quantize_kv_fp4_kernel(const Source src, const std::int32_t* order, const std::uint64_t* tile_valid_mask, int rows,
+                           int tiles, DenseOperands ops) {
   using T = Fp4Traits<PvMode>;
   __shared__ __align__(16) union {
     __nv_bfloat16 sv[tile * head_dim];
@@ -207,10 +214,13 @@ __global__ void __launch_bounds__(k_prep_threads, 4)
   } smem;
   __shared__ float warp_max[k_prep_warps];
   __shared__ std::uint32_t sf_hi_s[PvMode == Fp4PvMode::fp4 ? head_dim : 1];
+  __shared__ std::uint64_t tile_mask_s;
   h3::kernels::pdl_wait();
 
   const int h = blockIdx.x, t = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  if (tid == 0) tile_mask_s = tile_mask_of(tile_valid_mask, t, rows);
+  __syncthreads();
   const float4 mean = *reinterpret_cast<const float4*>(ops.k_mean + h * head_dim + 4 * lane);
 
   float rk[k_rows_per_warp][4];
@@ -220,7 +230,7 @@ __global__ void __launch_bounds__(k_prep_threads, 4)
     const int key = warp * k_rows_per_warp + i, r = t * tile + key;
     float x[4] = {0.f, 0.f, 0.f, 0.f};
     uint2 vraw = make_uint2(0u, 0u);
-    if (r < rows) {
+    if ((tile_mask_s >> key) & 1ull) {
       const int e = order ? order[std::size_t(h) * rows + r] : r;
       load_head_row(src.k, src.k_norm, src, e, h, lane, x);
       x[0] -= mean.x, x[1] -= mean.y, x[2] -= mean.z, x[3] -= mean.w;
@@ -249,14 +259,15 @@ __global__ void __launch_bounds__(k_prep_threads, 4)
   auto* ks_dst_tile = reinterpret_cast<std::uint32_t*>(ops.k_scale) + (std::size_t(h) * tiles + t) * (2 * tile);
 #pragma unroll
   for (int i = 0; i < k_rows_per_warp; ++i) {
-    const int key = warp * k_rows_per_warp + i, r = t * tile + key;
+    const int key = warp * k_rows_per_warp + i;
+    const bool valid = ((tile_mask_s >> key) & 1ull) != 0ull;
     const int slot = T::map_slot(key);
     std::uint32_t sf0 = 0u, sf1 = 0u;
-    const std::uint16_t q4 = (r < rows) ? quantize_row_128(rk[i], k_s2, sf0, sf1) : 0u;
+    const std::uint16_t q4 = valid ? quantize_row_128(rk[i], k_s2, sf0, sf1) : 0u;
     store_row_64(k_dst_tile + slot * k_row_bytes, q4, lane);
     if (lane == 0) {
-      ks_dst_tile[slot] = (r < rows) ? sf0 : 0u;
-      ks_dst_tile[tile + slot] = (r < rows) ? sf1 : 0u;
+      ks_dst_tile[slot] = valid ? sf0 : 0u;
+      ks_dst_tile[tile + slot] = valid ? sf1 : 0u;
     }
   }
   __syncthreads();
@@ -289,7 +300,6 @@ __global__ void __launch_bounds__(k_prep_threads, 4)
       l2::st16<l2::Evict::first>(v_dst + ch * tile + q4 * 16, make_uint4(p[0], p[1], p[2], p[3]), pol);
     }
   } else {
-    const int len = min(tile, rows - t * tile);
     std::uint32_t vq[4];
     const float vm = ops.v_mean[h * head_dim + ch_v];
     const float vs2 = ops.v_scale[h * head_dim + ch_v];
@@ -303,7 +313,8 @@ __global__ void __launch_bounds__(k_prep_threads, 4)
 #pragma unroll
       for (int j = 0; j < 16; ++j) {
         const int k_idx = blk * 16 + j;
-        const float val = k_idx < len ? (__bfloat162float(smem.sv[k_idx * head_dim + ch_v]) - vm) : 0.f;
+        const float val =
+            ((tile_mask_s >> k_idx) & 1ull) ? (__bfloat162float(smem.sv[k_idx * head_dim + ch_v]) - vm) : 0.f;
         vf[j] = val;
         bmax = fmaxf(bmax, fabsf(val));
       }
@@ -334,9 +345,14 @@ struct Fp4Params {
   Source src;
   const std::int32_t* order;
   DenseOperands ops;
-  int rows, kv_rows, tiles, heads, out_heads;
+  int rows, kv_rows, tiles, heads, kv_heads, out_heads;
   __nv_bfloat16* out;
   float pv_tau;
+  const float* attn_sinks;
+  const std::int32_t* tile_offsets;
+  const std::int32_t* tile_keys;
+  bool listed_per_head;
+  const std::uint64_t* tile_valid_mask;
 };
 
 __device__ __forceinline__ void scores_nvfp4(std::uint32_t kt, const std::uint32_t* ks0, const std::uint32_t* ks1,
@@ -539,11 +555,12 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
   h3::kernels::pdl_wait();
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, t4 = lane & 3;
   const int h = blockIdx.y, row0 = blockIdx.x * block_rows + warp * 16;
+  const int kv_h = (p.kv_heads < p.heads) ? (h / (p.heads / p.kv_heads)) : h;
   const std::uint32_t base = to_smem(smem);
 
   std::uint32_t qa[2][4];
   std::uint32_t sfa[2];
-  float qs[2];
+  float qs[2], eff_sink[2];
   bool any_query = false;
   {
     unsigned char* q_all = smem;
@@ -552,6 +569,14 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
     auto* q_sf0 = q_sf_all + warp * 32;
     auto* q_sf1 = q_sf0 + 16;
     auto* q_s2 = reinterpret_cast<float*>(q_sf_all + block_rows * 2) + warp * 16;
+    auto* q_sink = reinterpret_cast<float*>(q_sf_all + block_rows * 2) + block_rows + warp * 16;
+    const bool has_sinks = p.attn_sinks != nullptr;
+    const float sink_log2 = has_sinks ? (__ldg(p.attn_sinks + h) * k_log2e) : -INFINITY;
+    float km[4] = {0.f, 0.f, 0.f, 0.f};
+    if (has_sinks && p.src.input != Input::centred) {
+      const float4 km4 = *reinterpret_cast<const float4*>(p.ops.k_mean + kv_h * head_dim + 4 * lane);
+      km[0] = km4.x, km[1] = km4.y, km[2] = km4.z, km[3] = km4.w;
+    }
     if (p.ops.q) {
       for (int i = 0; i < 16; ++i) {
         const int r = row0 + i;
@@ -582,6 +607,7 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
           q_sf0[i] = sf0;
           q_sf1[i] = sf1;
           q_s2[i] = qs_i;
+          if (has_sinks) q_sink[i] = sink_log2;
         }
       }
     } else {
@@ -589,9 +615,15 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
         const int r = row0 + i, e = r < p.rows ? (p.order ? p.order[std::size_t(h) * p.rows + r] : r) : -1;
         float x[4] = {0.f, 0.f, 0.f, 0.f};
         const bool live = e >= 0 && e < p.src.queries;
+        float dot = 0.f;
         if (live) {
           any_query = true;
           load_head_row(p.src.q, p.src.q_norm, p.src, e, h, lane, x);
+          if (has_sinks) {
+            dot = x[0] * km[0] + x[1] * km[1] + x[2] * km[2] + x[3] * km[3];
+#pragma unroll
+            for (int o = 16; o; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+          }
           rotate(x, lane);
         }
         const float amax = warp_absmax4(x);
@@ -607,6 +639,7 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
           q_sf0[i] = live ? sf0 : 0u;
           q_sf1[i] = live ? sf1 : 0u;
           q_s2[i] = live ? (s2 * k_scale_log2) : -1.f;
+          if (has_sinks) q_sink[i] = sink_log2 - dot * k_scale_log2;
         }
       }
     }
@@ -619,18 +652,30 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
     sfa[1] = q_sf1[sfa_l];
     qs[0] = q_s2[gid];
     qs[1] = q_s2[gid + 8];
+    eff_sink[0] = has_sinks ? q_sink[gid] : -INFINITY;
+    eff_sink[1] = has_sinks ? q_sink[gid + 8] : -INFINITY;
   }
   const unsigned live_q = (qs[0] >= 0.f ? 1u : 0u) | (qs[1] >= 0.f ? 2u : 0u);
   qs[0] = fmaxf(qs[0], 0.f);
   qs[1] = fmaxf(qs[1], 0.f);
   if (!__syncthreads_or(any_query)) return;
 
-  const auto* kg = reinterpret_cast<const char*>(p.ops.k) + std::size_t(h) * p.tiles * (tile * head_dim);
-  const auto* vg = static_cast<const char*>(p.ops.v) + std::size_t(h) * p.tiles * T::v_bytes;
-  const auto* ksg = reinterpret_cast<const char*>(p.ops.k_scale) + std::size_t(h) * p.tiles * T::ks_bytes;
-  const auto* vsg = T::has_v_sf ? (reinterpret_cast<const char*>(p.ops.v_sf) + std::size_t(h) * p.tiles * T::vs_bytes)
-                                : nullptr;
-  const float* ks2_h = p.ops.k_tile_s2 + std::size_t(h) * p.tiles;
+  const auto* kg = reinterpret_cast<const char*>(p.ops.k) + std::size_t(kv_h) * p.tiles * (tile * head_dim);
+  const auto* vg = static_cast<const char*>(p.ops.v) + std::size_t(kv_h) * p.tiles * T::v_bytes;
+  const auto* ksg = reinterpret_cast<const char*>(p.ops.k_scale) + std::size_t(kv_h) * p.tiles * T::ks_bytes;
+  const auto* vsg = T::has_v_sf
+                        ? (reinterpret_cast<const char*>(p.ops.v_sf) + std::size_t(kv_h) * p.tiles * T::vs_bytes)
+                        : nullptr;
+  const float* ks2_h = p.ops.k_tile_s2 + std::size_t(kv_h) * p.tiles;
+
+  int list_begin = 0, list_count = p.tiles;
+  if (p.tile_offsets != nullptr) {
+    const int q_tiles = (p.rows + block_rows - 1) / block_rows;
+    const std::int32_t* h_offs =
+        p.listed_per_head ? (p.tile_offsets + std::size_t(h) * (q_tiles + 1)) : p.tile_offsets;
+    list_begin = __ldg(h_offs + blockIdx.x);
+    list_count = __ldg(h_offs + blockIdx.x + 1) - list_begin;
+  }
 
   static_assert(threads % 128 == 0, "copy offsets assume multiple of 128 threads");
   const std::uint32_t kdst = swizzle64(tid >> 2, tid & 3);
@@ -662,26 +707,30 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
   };
 
   float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+  if (p.attn_sinks != nullptr) {
+    const float init_l = exp2f(T::shift - 2.0f);
+    if (live_q & 1u) m[0] = eff_sink[0], l[0] = init_l;
+    if (live_q & 2u) m[1] = eff_sink[1], l[1] = init_l;
+  }
   // Fixed reverse KV scan keeps online softmax bit-identical across CTA shapes and locks concurrent CTAs onto shared L2 tiles.
-  auto kv_tile_of = [&](int j) { return p.tiles - 1 - j; };
+  auto kv_tile_of = [&](int j) { return p.tile_offsets ? __ldg(p.tile_keys + list_begin + j) : (p.tiles - 1 - j); };
 
 #pragma unroll
   for (int j = 0; j < Stages - 1; ++j) {
-    if (j < p.tiles) issue(j, kv_tile_of(j));
+    if (j < list_count) issue(j, kv_tile_of(j));
     cp_commit();
   }
 
-  const int tail_rem = p.kv_rows - (p.tiles - 1) * tile;
   if constexpr (PvMode == Fp4PvMode::fp4) {
     float o[16][4];
 #pragma unroll
     for (int nt = 0; nt < 16; ++nt) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.f;
     int slot = 0, next = Stages - 1;
-    for (int j = 0; j < p.tiles; ++j) {
+    for (int j = 0; j < list_count; ++j) {
       const int tile_idx = kv_tile_of(j);
       cp_wait<Stages - 2>();
       __syncthreads();
-      if (j + Stages - 1 < p.tiles) issue(next, kv_tile_of(j + Stages - 1));
+      if (j + Stages - 1 < list_count) issue(next, kv_tile_of(j + Stages - 1));
       cp_commit();
       next = next + 1 == Stages ? 0 : next + 1;
 
@@ -695,12 +744,13 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
 
       const float k_s2 = __ldg(ks2_h + tile_idx);
       float q_eff[2] = {qs[0] * k_s2, qs[1] * k_s2};
-      if (tile_idx == p.tiles - 1 && tail_rem < tile) {
+      const std::uint64_t mask = tile_mask_of(p.tile_valid_mask, tile_idx, p.kv_rows);
+      if (mask != ~0ull) {
 #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
           const int s0 = nt * 8 + 2 * t4;
-          const bool v0 = T::unmap_slot(s0) < tail_rem;
-          const bool v1 = T::unmap_slot(s0 + 1) < tail_rem;
+          const bool v0 = ((mask >> T::unmap_slot(s0)) & 1ull) != 0ull;
+          const bool v1 = ((mask >> T::unmap_slot(s0 + 1)) & 1ull) != 0ull;
           t[nt][0] = v0 ? (t[nt][0] * q_eff[0]) : -3e38f;
           t[nt][1] = v1 ? (t[nt][1] * q_eff[0]) : -3e38f;
           t[nt][2] = v0 ? (t[nt][2] * q_eff[1]) : -3e38f;
@@ -714,19 +764,20 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
     }
     cp_wait<0>();
     h3::kernels::pdl_launch_dependents();
+    const float* vm_h = (p.attn_sinks == nullptr && p.ops.v_mean != nullptr) ? (p.ops.v_mean + kv_h * head_dim) : nullptr;
     store_dense_output<true, true>(
         o, l, row0, gid, t4, h, p.rows, p.src.queries, p.out_heads, p.order, p.out,
-        [&](int d) { return *reinterpret_cast<const float2*>(p.ops.v_scale + h * head_dim + d); }, p.ops.v_mean);
+        [&](int d) { return *reinterpret_cast<const float2*>(p.ops.v_scale + kv_h * head_dim + d); }, vm_h);
   } else {
     std::uint32_t o16[16][2];
 #pragma unroll
     for (int nt = 0; nt < 16; ++nt) o16[nt][0] = o16[nt][1] = 0u;
     int slot = 0, next = Stages - 1;
-    for (int j = 0; j < p.tiles; ++j) {
+    for (int j = 0; j < list_count; ++j) {
       const int tile_idx = kv_tile_of(j);
       cp_wait<Stages - 2>();
       __syncthreads();
-      if (j + Stages - 1 < p.tiles) issue(next, kv_tile_of(j + Stages - 1));
+      if (j + Stages - 1 < list_count) issue(next, kv_tile_of(j + Stages - 1));
       cp_commit();
       next = next + 1 == Stages ? 0 : next + 1;
 
@@ -739,12 +790,13 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
 
       const float k_s2 = __ldg(ks2_h + tile_idx);
       float q_eff[2] = {qs[0] * k_s2, qs[1] * k_s2};
-      if (tile_idx == p.tiles - 1 && tail_rem < tile) {
+      const std::uint64_t mask = tile_mask_of(p.tile_valid_mask, tile_idx, p.kv_rows);
+      if (mask != ~0ull) {
 #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
           const int s0 = nt * 8 + 2 * t4;
-          const bool v0 = T::unmap_slot(s0) < tail_rem;
-          const bool v1 = T::unmap_slot(s0 + 1) < tail_rem;
+          const bool v0 = ((mask >> T::unmap_slot(s0)) & 1ull) != 0ull;
+          const bool v1 = ((mask >> T::unmap_slot(s0 + 1)) & 1ull) != 0ull;
           t[nt][0] = v0 ? (t[nt][0] * q_eff[0]) : -3e38f;
           t[nt][1] = v1 ? (t[nt][1] * q_eff[0]) : -3e38f;
           t[nt][2] = v0 ? (t[nt][2] * q_eff[1]) : -3e38f;
@@ -774,7 +826,7 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
 #pragma unroll
       for (int nt = 0; nt < 16; ++nt) {
         const int dim = 8 * nt + 2 * t4;
-        const float2 vs = *reinterpret_cast<const float2*>(p.ops.v_scale + h * head_dim + dim);
+        const float2 vs = *reinterpret_cast<const float2*>(p.ops.v_scale + kv_h * head_dim + dim);
         const float2 ov = __half22float2(*reinterpret_cast<const __half2*>(&o16[nt][r]));
         *reinterpret_cast<__nv_bfloat162*>(dst + dim) = __floats2bfloat162_rn(ov.x * inv * vs.x, ov.y * inv * vs.y);
       }
@@ -814,7 +866,14 @@ void dispatch_fp4(const Fp4Params& p, Shape shape, cudaStream_t stream) {
 
 }
 
-Shape pick_fp4_shape_120a(const Device& device, Fp4PvMode pv_mode) {
+Shape pick_fp4_shape_120a(const Device& device, Fp4PvMode pv_mode, int listed_q_tile_rows) {
+  if (listed_q_tile_rows > 0) {
+    const int w = listed_q_tile_rows / 16;
+    if (pv_mode == Fp4PvMode::fp4) {
+      return device.smem_per_sm >= fp4_smem_bytes<Fp4PvMode::fp4, 8, 3> + 1024 ? Shape{w, 3} : Shape{w, 2};
+    }
+    return device.smem_per_sm >= fp4_smem_bytes<Fp4PvMode::fp8, 8, 3> + 1024 ? Shape{w, 3} : Shape{w, 2};
+  }
   if (pv_mode == Fp4PvMode::fp4) {
     return device.smem_per_sm >= fp4_smem_bytes<Fp4PvMode::fp4, 12, 3> + 1024 ? Shape{12, 3} : Shape{8, 3};
   }
@@ -823,24 +882,28 @@ Shape pick_fp4_shape_120a(const Device& device, Fp4PvMode pv_mode) {
 }
 
 void prepare_dense_fp4_120a(const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
-                            Fp4PvMode pv_mode, cudaStream_t stream) {
+                            Fp4PvMode pv_mode, cudaStream_t stream, const std::uint64_t* tile_valid_mask,
+                            bool center_v) {
   if (!ptx::device_has_fp4()) throw std::runtime_error("mma_fp4 requires Blackwell (sm_120 / sm_121)");
   const int tiles = div_up(rows, tile);
   const int k_stride = tiles > k_sample_target ? std::max(1, tiles / k_sample_target) : 1;
   const dim3 grid(heads, tiles);
   float* v_sum_tiles = pv_mode == Fp4PvMode::fp4 ? static_cast<float*>(ops.v) : nullptr;
-  sum_kv_fp4_kernel<<<grid, k_prep_threads, 0, stream>>>(src, order, rows, tiles, k_stride, ops, v_sum_tiles);
+  sum_kv_fp4_kernel<<<grid, k_prep_threads, 0, stream>>>(src, order, tile_valid_mask, rows, tiles, k_stride, ops,
+                                                         v_sum_tiles);
   CUDA_CHECK(cudaGetLastError());
   if (pv_mode == Fp4PvMode::fp4) {
     reduce_kv_fp4_kernel<Fp4PvMode::fp4><<<heads, head_dim, 0, stream>>>(
-        rows, tiles, k_stride, src.input == Input::centred, ops, v_sum_tiles);
+        tile_valid_mask, rows, tiles, k_stride, src.input == Input::centred, center_v, ops, v_sum_tiles);
     CUDA_CHECK(cudaGetLastError());
-    quantize_kv_fp4_kernel<Fp4PvMode::fp4><<<grid, k_prep_threads, 0, stream>>>(src, order, rows, tiles, ops);
+    quantize_kv_fp4_kernel<Fp4PvMode::fp4><<<grid, k_prep_threads, 0, stream>>>(src, order, tile_valid_mask, rows,
+                                                                                tiles, ops);
   } else {
     reduce_kv_fp4_kernel<Fp4PvMode::fp8><<<heads, head_dim, 0, stream>>>(
-        rows, tiles, k_stride, src.input == Input::centred, ops, nullptr);
+        tile_valid_mask, rows, tiles, k_stride, src.input == Input::centred, center_v, ops, nullptr);
     CUDA_CHECK(cudaGetLastError());
-    quantize_kv_fp4_kernel<Fp4PvMode::fp8><<<grid, k_prep_threads, 0, stream>>>(src, order, rows, tiles, ops);
+    quantize_kv_fp4_kernel<Fp4PvMode::fp8><<<grid, k_prep_threads, 0, stream>>>(src, order, tile_valid_mask, rows,
+                                                                                tiles, ops);
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -930,11 +993,28 @@ void repack_dense_int8_to_fp4_120a(const DenseOperands& ops, int rows, int heads
 
 void run_dense_fp4_120a(const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
                         Shape shape, Fp4PvMode pv_mode, __nv_bfloat16* out, cudaStream_t stream, int out_heads,
-                        int kv_rows) {
+                        int kv_rows, const DenseExtra& extra) {
   if (!ptx::device_has_fp4()) throw std::runtime_error("mma_fp4 requires Blackwell (sm_120 / sm_121)");
   const int eff_out_heads = out_heads > 0 ? out_heads : heads;
   const int eff_kv = kv_rows > 0 ? kv_rows : rows;
-  const Fp4Params params{src, order, ops, rows, eff_kv, div_up(eff_kv, tile), heads, eff_out_heads, out, k_pv_tau};
+  const int eff_kv_heads = extra.kv_heads > 0 ? extra.kv_heads : heads;
+  H3_CHECK(eff_kv_heads > 0 && (heads % eff_kv_heads) == 0, "run_dense_fp4_120a: heads must be divisible by kv_heads");
+  const Fp4Params params{src,
+                         order,
+                         ops,
+                         rows,
+                         eff_kv,
+                         div_up(eff_kv, tile),
+                         heads,
+                         eff_kv_heads,
+                         eff_out_heads,
+                         out,
+                         k_pv_tau,
+                         extra.attn_sinks,
+                         extra.tile_offsets,
+                         extra.tile_keys,
+                         extra.listed_per_head,
+                         extra.tile_valid_mask};
   if (pv_mode == Fp4PvMode::fp4) dispatch_fp4<Fp4PvMode::fp4>(params, shape, stream);
   else dispatch_fp4<Fp4PvMode::fp8>(params, shape, stream);
 }

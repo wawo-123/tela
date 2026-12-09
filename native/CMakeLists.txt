@@ -205,6 +205,8 @@ h3_apply_warnings(h3_vram)
 add_library(h3_common STATIC
   src/models/common/blob_store.cpp
   src/models/common/graph.cpp
+  src/models/common/embed_table.cpp
+  src/models/common/linear_slot.cpp
   src/models/common/horizon_basis.cu
   src/models/common/plato_key.cpp
   src/models/common/sampler.cu
@@ -294,6 +296,42 @@ add_library(h3_wan_vae STATIC
 target_link_libraries(h3_wan_vae PUBLIC h3_common)
 h3_apply_warnings(h3_wan_vae)
 
+add_library(h3_qwen35 STATIC
+  src/models/qwen35/qwen35.cpp
+  src/models/qwen35/kernels/gdn.cu
+)
+target_link_libraries(h3_qwen35 PUBLIC h3_common)
+target_include_directories(h3_qwen35 SYSTEM PRIVATE third_party)
+h3_apply_warnings(h3_qwen35)
+
+add_library(h3_magi2_kernels STATIC
+  src/models/magi2/kernels/mhc.cu
+  src/models/magi2/kernels/patch.cu
+)
+target_link_libraries(h3_magi2_kernels PUBLIC h3_kernels)
+h3_apply_warnings(h3_magi2_kernels)
+
+add_library(h3_magi2_dit STATIC
+  src/models/magi2/config.cpp
+  src/models/magi2/audio_vae.cpp
+  src/models/magi2/preview_weights.cpp
+  src/models/magi2/preview.cpp
+  src/models/magi2/refiner.cpp
+)
+target_link_libraries(h3_magi2_dit PUBLIC h3_common h3_magi2_kernels)
+target_include_directories(h3_magi2_dit SYSTEM PRIVATE third_party)
+h3_apply_warnings(h3_magi2_dit)
+
+add_library(h3_magi2_pipeline STATIC
+  src/models/magi2/options.cpp
+  src/models/magi2/prompt_format.cpp
+  src/models/magi2/pipeline.cpp
+)
+target_link_libraries(h3_magi2_pipeline PUBLIC h3_magi2_dit h3_qwen35 h3_wan_vae h3_engine_util)
+target_include_directories(h3_magi2_pipeline SYSTEM PRIVATE third_party)
+target_compile_definitions(h3_magi2_pipeline PRIVATE H3_STATIC)
+h3_apply_warnings(h3_magi2_pipeline)
+
 set(H3_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched FFmpeg 5.1 (codec_gazer) libs")
 set(_h3_cg_ext "")
 foreach(_cg_cand "${H3_CODEC_GAZER_ROOT}" "$ENV{H3_CODEC_GAZER_ROOT}" "$ENV{H3_DATA}/tools/codec_gazer")
@@ -352,7 +390,7 @@ target_compile_definitions(h3_engine_core PUBLIC H3_STATIC)
 h3_apply_warnings(h3_engine_core)
 
 add_library(h3_engine_deps INTERFACE)
-target_link_libraries(h3_engine_deps INTERFACE h3_h3_pipeline h3_engine_util)
+target_link_libraries(h3_engine_deps INTERFACE h3_h3_pipeline h3_magi2_pipeline h3_engine_util)
 
 add_library(h3_engine STATIC $<TARGET_OBJECTS:h3_engine_core_obj> src/engine/registry.cpp src/engine/c_api.cpp)
 target_link_libraries(h3_engine PUBLIC h3_engine_deps)
@@ -576,6 +614,7 @@ if(H3_TESTS)
   h3_add_test(cpu spill_file_lifecycle_and_stale_sweep tests/cpu/spill_file.cpp h3_core)
   h3_add_test(cpu safetensors_prefix_filter tests/cpu/safetensors_prefix_filter.cpp h3_core)
   h3_add_test(cpu tokenizer_gemma tests/cpu/tokenizer_gemma.cpp h3_common)
+  h3_add_test(cpu magi2_config_and_schedule tests/cpu/magi2_config_and_schedule.cpp h3_magi2_pipeline h3_engine)
   h3_add_test(cpu regressions_v0518 tests/cpu/regressions_v0518.cpp h3_qwen3vl h3_engine httplib::httplib)
   target_sources(test_regressions_v0518 PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
   add_dependencies(test_regressions_v0518 h3-cli)
@@ -625,6 +664,11 @@ if(H3_TESTS)
   h3_add_test(l0 kernels_int8_rope tests/l0/kernels_int8_rope.cu h3_kernels)
   h3_add_test(l0 kernels_philox tests/l0/kernels_philox.cu h3_kernels)
   h3_add_test(l0 kernels_w4a8_moe tests/l0/kernels_w4a8_moe.cu h3_gpu)
+  h3_add_test(l0 magi2_attn_sinks_oracle tests/l0/magi2_attn_sinks_oracle.cu h3_kernels)
+  h3_add_test(l0 magi2_attn_listed_gqa_oracle tests/l0/magi2_attn_listed_gqa_oracle.cu h3_kernels)
+  h3_add_test(l0 magi2_mh_moe_oracle tests/l0/magi2_mh_moe_oracle.cu h3_kernels)
+  h3_add_test(l0 magi2_gated_deltanet_oracle tests/l0/magi2_gated_deltanet_oracle.cu h3_qwen35)
+  h3_add_test(l0 magi2_mhc_sinkhorn_swiglu7_oracle tests/l0/magi2_mhc_sinkhorn_swiglu7_oracle.cu h3_magi2_kernels)
 
   h3_add_test(l1 audio_vae_decode tests/l1/audio_vae_decode.cpp h3_audio_vae)
   h3_add_test(l1 audio_vae_encode tests/l1/audio_vae_encode.cpp h3_audio_vae)
@@ -656,4 +700,5 @@ if(H3_TESTS)
   h3_add_test(l1 qwen3vl_prefix_hotswap tests/l1/qwen3vl_prefix_hotswap.cu h3_h3_pipeline h3_qwen3vl h3_engine)
   h3_add_test(l1 vae_blend_per_batch tests/l1/vae_blend_per_batch.cu h3_video_vae)
   h3_add_test(l1 wan_vae_parity tests/l1/wan_vae_parity.cpp h3_wan_vae)
+  h3_add_test(l1 magi2_lifecycle_and_ring_tsan tests/l1/magi2_lifecycle_and_ring_tsan.cpp h3_magi2_pipeline h3_engine)
 endif()

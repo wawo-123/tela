@@ -102,6 +102,12 @@ __device__ __forceinline__ void apply_norm_rope(float (&x)[4], const __nv_bfloat
   apply_pair(is_low ? t1.z : t1.w, 3);
 }
 
+__device__ __forceinline__ std::uint64_t tile_mask_of(const std::uint64_t* tile_valid_mask, int t, int rows) {
+  const int rem = rows - t * tile;
+  const std::uint64_t tail = rem >= tile ? ~0ull : (rem <= 0 ? 0ull : ((1ull << rem) - 1ull));
+  return tile_valid_mask ? (__ldg(tile_valid_mask + t) & tail) : tail;
+}
+
 __device__ __forceinline__ long long kv_stride_of(const Source& src) noexcept {
   return src.kv_row_stride ? src.kv_row_stride : src.row_stride;
 }

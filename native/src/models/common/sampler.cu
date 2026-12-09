@@ -142,6 +142,26 @@ StepCoeffs dpmpp_2m_coeffs(std::span<const float> sigmas, int step, double sigma
   return pack_coeffs(c_x, gamma * (1.0 + 1.0 / (2.0 * r)), -gamma / (2.0 * r));
 }
 
+StepCoeffs flow_unipc_coeffs(std::span<const float> sigmas, int step, double sigma_s_raw, double sigma_t, float shift) {
+  if (step == 0) return euler_coeffs(sigma_s_raw, sigma_t);
+  const double sigma_s = effective_sigma(sigmas, step, shift);
+  const double sigma_prev = effective_sigma(sigmas, step - 1, shift);
+  require_open_unit_sigma(sigma_s, "flow_unipc");
+  require_open_unit_sigma(sigma_t, "flow_unipc");
+  require_open_unit_sigma(sigma_prev, "flow_unipc");
+  const double lam_s = log_snr(sigma_s);
+  const double lam_t = log_snr(sigma_t);
+  const double lam_prev = log_snr(sigma_prev);
+  const double h = lam_t - lam_s;
+  const double h_prev = lam_s - lam_prev;
+  const double r = h_prev / h;
+  if (!(h > 0.0) || !(r > 1e-12)) return euler_coeffs(sigma_s, sigma_t);
+  const double c_x = sigma_t / sigma_s;
+  const double gamma = (1.0 - sigma_t) * (-std::expm1(-h));
+  const double corr = gamma / (2.0 * r);
+  return pack_coeffs(c_x, gamma + corr, -corr);
+}
+
 StepCoeffs er_sde_coeffs(std::span<const float> sigmas, int step, double sigma_t, float shift) {
   const double sigma_s = effective_sigma(sigmas, step, shift);
   require_open_unit_sigma(sigma_s, "er_sde");
@@ -278,6 +298,7 @@ StepCoeffs step_coeffs(Sampler sampler, std::span<const float> sigmas, int step,
     case Sampler::dpmpp_2m: return dpmpp_2m_coeffs(sigmas, step, sigma_s, sigma_t);
     case Sampler::dpmpp_2m_sde: return dpmpp_sde_coeffs(sigmas, step, sigma_t, shift, false);
     case Sampler::dpmpp_3m_sde: return dpmpp_sde_coeffs(sigmas, step, sigma_t, shift, true);
+    case Sampler::flow_unipc: return flow_unipc_coeffs(sigmas, step, sigma_s, sigma_t, shift);
     case Sampler::lcm: break;
   }
   throw std::runtime_error("sampler: unknown sampler");

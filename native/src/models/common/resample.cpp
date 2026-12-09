@@ -42,16 +42,21 @@ ResampledAudio resample_polyphase(const float* pcm, int count, int in_channels, 
   out.channels = out_channels;
   out.rate = out_rate;
   out.samples.resize(std::size_t(out_channels) * out.count);
+  const double half_support = double(k_lowpass_width) * double(orig) / double(base);
   for (int s = 0; s < out_channels; ++s) {
     const int source = std::min(s, in_channels - 1);
     for (int o = 0; o < out.count; ++o) {
       const int group = o / neu;
-      const float* row = &rows[std::size_t(o % neu) * taps];
+      const int phase = o % neu;
+      const float* row = &rows[std::size_t(phase) * taps];
+      const double center = double(phase) * double(orig) / double(neu) + double(width);
+      const std::int64_t base_at = std::int64_t(group) * orig - width;
+      const int j_lo = std::max(0, std::max(int(std::floor(center - half_support)),
+                                            int(std::max<std::int64_t>(0, -base_at))));
+      const int j_hi = std::min(taps, std::min(int(std::ceil(center + half_support)) + 1,
+                                               int(std::min<std::int64_t>(taps, std::int64_t(count) - base_at))));
       double sum = 0;
-      for (int j = 0; j < taps; ++j) {
-        const std::int64_t at = std::int64_t(group) * orig + j - width;
-        if (at >= 0 && at < count) sum += double(row[j]) * pcm[at * in_channels + source];
-      }
+      for (int j = j_lo; j < j_hi; ++j) sum += double(row[j]) * pcm[(base_at + j) * in_channels + source];
       out.samples[std::size_t(s) * out.count + o] = float(sum);
     }
   }

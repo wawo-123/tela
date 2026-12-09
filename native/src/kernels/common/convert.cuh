@@ -75,6 +75,13 @@ __device__ __forceinline__ float silu_f32(float x) {
   return x / (1.0f + expf(-x));
 }
 
+__device__ __forceinline__ float swiglu7_f32(float gate, float up) {
+  const float xg = fminf(gate, 7.0f);
+  const float xu = fminf(fmaxf(up, -7.0f), 7.0f);
+  const float swish = (xg < -50.0f) ? 0.0f : (xg / (1.0f + expf(-1.702f * xg)));
+  return swish * (xu + 1.0f);
+}
+
 __device__ __forceinline__ float block_reduce_sum_256(float v, float* sm8) {
   return block_reduce_sum<256>(v, sm8);
 }

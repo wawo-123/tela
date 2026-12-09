@@ -73,13 +73,18 @@ Utf8Step decode_utf8_step(const std::uint8_t* p, std::size_t rem) noexcept {
   return {};
 }
 
-void decode_utf8(std::string_view s, std::vector<std::uint32_t>& out) {
+using ByteSpan = std::pair<std::uint32_t, std::uint32_t>;
+
+void decode_utf8_spans(std::string_view s, std::uint32_t base_off, std::vector<std::uint32_t>& cps,
+                       std::vector<ByteSpan>& spans) {
   const auto* p = reinterpret_cast<const std::uint8_t*>(s.data());
   const std::size_t n = s.size();
   for (std::size_t i = 0; i < n;) {
     const Utf8Step step = decode_utf8_step(p + i, n - i);
-    out.push_back(step.cp);
-    i += step.len ? step.len : 1;
+    const std::size_t adv = step.len ? step.len : 1;
+    cps.push_back(step.cp);
+    spans.emplace_back(base_off + static_cast<std::uint32_t>(i), base_off + static_cast<std::uint32_t>(i + adv));
+    i += adv;
   }
 }
 
@@ -103,6 +108,11 @@ bool is_letter(std::uint32_t cp) {
 bool is_number(std::uint32_t cp) {
   if (cp < 0x80) return cp >= '0' && cp <= '9';
   return in_ranges(cp, number_ranges);
+}
+
+bool is_cjk(std::uint32_t cp) noexcept {
+  return (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0xF900 && cp <= 0xFAFF) ||
+         (cp >= 0x20000 && cp <= 0x2FA1F);
 }
 
 bool is_space(std::uint32_t cp) {
@@ -165,7 +175,8 @@ std::optional<std::uint32_t> compose_pair(std::uint32_t a, std::uint32_t b) {
   return std::nullopt;
 }
 
-std::vector<std::uint32_t> nfc(std::string_view piece) {
+void nfc_with_spans(std::string_view piece, std::uint32_t base_off, std::vector<std::uint32_t>& out_cps,
+                    std::vector<ByteSpan>& out_spans) {
   bool is_ascii = true;
   for (unsigned char c : piece) {
     if (c >= 0x80) {
@@ -173,58 +184,78 @@ std::vector<std::uint32_t> nfc(std::string_view piece) {
       break;
     }
   }
-  std::vector<std::uint32_t> out;
-  out.reserve(piece.size());
+  out_cps.reserve(piece.size());
+  out_spans.reserve(piece.size());
   if (is_ascii) {
-    for (unsigned char c : piece) out.push_back(c);
-    return out;
+    for (std::size_t i = 0; i < piece.size(); ++i) {
+      out_cps.push_back(static_cast<unsigned char>(piece[i]));
+      out_spans.emplace_back(base_off + static_cast<std::uint32_t>(i), base_off + static_cast<std::uint32_t>(i + 1));
+    }
+    return;
   }
 
-  std::vector<std::uint32_t> raw, nfd;
-  raw.reserve(piece.size());
-  decode_utf8(piece, raw);
-  nfd.reserve(raw.size() * 2);
-  for (std::uint32_t cp : raw) decompose_cp(cp, nfd);
+  std::vector<std::uint32_t> raw_cps, nfd_cps, tmp;
+  std::vector<ByteSpan> raw_spans, nfd_spans;
+  raw_cps.reserve(piece.size());
+  raw_spans.reserve(piece.size());
+  decode_utf8_spans(piece, base_off, raw_cps, raw_spans);
+  nfd_cps.reserve(raw_cps.size() * 2);
+  nfd_spans.reserve(raw_cps.size() * 2);
+  for (std::size_t k = 0; k < raw_cps.size(); ++k) {
+    tmp.clear();
+    decompose_cp(raw_cps[k], tmp);
+    for (std::uint32_t dcp : tmp) {
+      nfd_cps.push_back(dcp);
+      nfd_spans.push_back(raw_spans[k]);
+    }
+  }
 
-  for (std::size_t i = 0; i < nfd.size();) {
-    if (combining_class(nfd[i]) == 0) {
+  for (std::size_t i = 0; i < nfd_cps.size();) {
+    if (combining_class(nfd_cps[i]) == 0) {
       ++i;
       continue;
     }
     std::size_t j = i + 1;
-    while (j < nfd.size() && combining_class(nfd[j]) > 0) ++j;
+    while (j < nfd_cps.size() && combining_class(nfd_cps[j]) > 0) ++j;
     for (std::size_t a = i + 1; a < j; ++a) {
-      const std::uint32_t cur = nfd[a];
+      const std::uint32_t cur = nfd_cps[a];
+      const ByteSpan cur_sp = nfd_spans[a];
       const std::uint8_t cur_ccc = combining_class(cur);
       std::size_t b = a;
-      while (b > i && combining_class(nfd[b - 1]) > cur_ccc) {
-        nfd[b] = nfd[b - 1];
+      while (b > i && combining_class(nfd_cps[b - 1]) > cur_ccc) {
+        nfd_cps[b] = nfd_cps[b - 1];
+        nfd_spans[b] = nfd_spans[b - 1];
         --b;
       }
-      nfd[b] = cur;
+      nfd_cps[b] = cur;
+      nfd_spans[b] = cur_sp;
     }
     i = j;
   }
 
   std::size_t starter_idx = std::size_t(-1);
   std::uint8_t last_ccc = 0;
-  for (std::uint32_t cp : nfd) {
+  for (std::size_t k = 0; k < nfd_cps.size(); ++k) {
+    const std::uint32_t cp = nfd_cps[k];
+    const ByteSpan sp = nfd_spans[k];
     const std::uint8_t ccc = combining_class(cp);
     if (starter_idx != std::size_t(-1) && (last_ccc == 0 || last_ccc < ccc)) {
-      if (const auto composed = compose_pair(out[starter_idx], cp)) {
-        out[starter_idx] = *composed;
+      if (const auto composed = compose_pair(out_cps[starter_idx], cp)) {
+        out_cps[starter_idx] = *composed;
+        out_spans[starter_idx].first = std::min(out_spans[starter_idx].first, sp.first);
+        out_spans[starter_idx].second = std::max(out_spans[starter_idx].second, sp.second);
         continue;
       }
     }
     if (ccc == 0) {
-      starter_idx = out.size();
+      starter_idx = out_cps.size();
       last_ccc = 0;
     } else {
       last_ccc = ccc;
     }
-    out.push_back(cp);
+    out_cps.push_back(cp);
+    out_spans.push_back(sp);
   }
-  return out;
 }
 
 struct ByteUtf8Table {
@@ -255,44 +286,51 @@ inline constexpr ByteUtf8Table k_byte_table = make_byte_table();
 std::uint32_t ascii_lower(std::uint32_t cp) { return (cp >= 'A' && cp <= 'Z') ? cp + 32 : cp; }
 
 template <class Emit>
-void pretokenize(std::span<const std::uint32_t> cps, Emit&& emit) {
+void pretokenize(std::span<const std::uint32_t> cps, bool isolate_cjk, Emit&& emit) {
   const std::size_t n = cps.size();
+  const auto is_word_letter = [&](std::uint32_t cp) { return is_letter(cp) && !(isolate_cjk && is_cjk(cp)); };
   std::size_t i = 0;
   while (i < n) {
+    if (isolate_cjk && is_cjk(cps[i])) {
+      emit(i, std::size_t(1));
+      ++i;
+      continue;
+    }
+
     if (cps[i] == '\'' && i + 1 < n) {
       const std::uint32_t c1 = ascii_lower(cps[i + 1]);
       if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
-        emit(cps.subspan(i, 2));
+        emit(i, std::size_t(2));
         i += 2;
         continue;
       }
       if (i + 2 < n) {
         const std::uint32_t c2 = ascii_lower(cps[i + 2]);
         if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
-          emit(cps.subspan(i, 3));
+          emit(i, std::size_t(3));
           i += 3;
           continue;
         }
       }
     }
 
-    if (is_letter(cps[i])) {
+    if (is_word_letter(cps[i])) {
       std::size_t j = i + 1;
-      while (j < n && is_letter(cps[j])) ++j;
-      emit(cps.subspan(i, j - i));
+      while (j < n && is_word_letter(cps[j])) ++j;
+      emit(i, j - i);
       i = j;
       continue;
     }
-    if (cps[i] != '\r' && cps[i] != '\n' && !is_number(cps[i]) && i + 1 < n && is_letter(cps[i + 1])) {
+    if (cps[i] != '\r' && cps[i] != '\n' && !is_number(cps[i]) && i + 1 < n && is_word_letter(cps[i + 1])) {
       std::size_t j = i + 2;
-      while (j < n && is_letter(cps[j])) ++j;
-      emit(cps.subspan(i, j - i));
+      while (j < n && is_word_letter(cps[j])) ++j;
+      emit(i, j - i);
       i = j;
       continue;
     }
 
     if (is_number(cps[i])) {
-      emit(cps.subspan(i, 1));
+      emit(i, std::size_t(1));
       ++i;
       continue;
     }
@@ -302,7 +340,7 @@ void pretokenize(std::span<const std::uint32_t> cps, Emit&& emit) {
       std::size_t j = (cps[i] == ' ') ? i + 2 : i + 1;
       while (j < n && is_punct(cps[j])) ++j;
       while (j < n && (cps[j] == '\r' || cps[j] == '\n')) ++j;
-      emit(cps.subspan(i, j - i));
+      emit(i, j - i);
       i = j;
       continue;
     }
@@ -315,23 +353,23 @@ void pretokenize(std::span<const std::uint32_t> cps, Emit&& emit) {
     }
 
     if (last_nl != std::size_t(-1)) {
-      emit(cps.subspan(i, last_nl + 1 - i));
+      emit(i, last_nl + 1 - i);
       i = last_nl + 1;
       continue;
     }
 
     if (k == n) {
-      emit(cps.subspan(i, k - i));
+      emit(i, k - i);
       i = k;
       continue;
     }
     if (k - i > 1) {
-      emit(cps.subspan(i, k - 1 - i));
+      emit(i, k - 1 - i);
       i = k - 1;
       continue;
     }
 
-    emit(cps.subspan(i, k - i));
+    emit(i, k - i);
     i = k;
   }
 }
@@ -341,6 +379,8 @@ struct BpeNode {
   std::int32_t previous = -1;
   std::int32_t next = -1;
   std::uint32_t generation = 0;
+  std::uint32_t byte_begin = 0;
+  std::uint32_t byte_end = 0;
   bool live = true;
 };
 
@@ -411,7 +451,7 @@ void Tokenizer::populate_byte_ids() {
   }
 }
 
-void Tokenizer::merge_symbols(std::span<const std::int32_t> symbols, std::vector<std::int32_t>& out) const {
+void Tokenizer::merge_symbol_spans(std::span<const TokenSpan> symbols, std::vector<TokenSpan>& out) const {
   const std::size_t n = symbols.size();
   if (n == 0) return;
   if (n == 1) {
@@ -425,9 +465,11 @@ void Tokenizer::merge_symbols(std::span<const std::int32_t> symbols, std::vector
   std::vector<BpeNode> nodes(n);
   for (std::size_t i = 0; i < n; ++i) {
     nodes[i] = BpeNode{
-        .symbol = symbols[i],
+        .symbol = symbols[i].id,
         .previous = static_cast<std::int32_t>(i) - 1,
         .next = (i + 1 == n) ? -1 : static_cast<std::int32_t>(i + 1),
+        .byte_begin = symbols[i].byte_begin,
+        .byte_end = symbols[i].byte_end,
     };
   }
 
@@ -457,6 +499,7 @@ void Tokenizer::merge_symbols(std::span<const std::int32_t> symbols, std::vector
     }
     left.symbol = c.result;
     ++left.generation;
+    left.byte_end = std::max(left.byte_end, right.byte_end);
     left.next = right.next;
     right.live = false;
     ++right.generation;
@@ -466,53 +509,75 @@ void Tokenizer::merge_symbols(std::span<const std::int32_t> symbols, std::vector
   }
 
   for (std::int32_t i = 0; i >= 0; i = nodes[static_cast<std::size_t>(i)].next) {
-    out.push_back(nodes[static_cast<std::size_t>(i)].symbol);
+    const BpeNode& node = nodes[static_cast<std::size_t>(i)];
+    out.push_back(TokenSpan{node.symbol, node.byte_begin, node.byte_end});
   }
 }
 
-void Tokenizer::encode_gpt2_piece(std::span<const std::uint32_t> cps, std::vector<std::int32_t>& out) const {
+void Tokenizer::encode_gpt2_piece_spans(std::span<const std::uint32_t> cps,
+                                        std::span<const ByteSpan> cp_spans, std::vector<TokenSpan>& out) const {
+  if (cps.empty()) return;
   std::string utf8;
   utf8.reserve(cps.size() * 2);
-  for (std::uint32_t cp : cps) append_utf8(cp, utf8);
+  std::vector<ByteSpan> byte_spans;
+  byte_spans.reserve(cps.size() * 2);
+  for (std::size_t k = 0; k < cps.size(); ++k) {
+    const std::size_t before = utf8.size();
+    append_utf8(cps[k], utf8);
+    const std::size_t len = utf8.size() - before;
+    const ByteSpan sp = cp_spans[k];
+    if (len == static_cast<std::size_t>(sp.second - sp.first)) {
+      for (std::size_t j = 0; j < len; ++j)
+        byte_spans.emplace_back(sp.first + static_cast<std::uint32_t>(j),
+                                sp.first + static_cast<std::uint32_t>(j + 1));
+    } else {
+      for (std::size_t j = 0; j < len; ++j) byte_spans.push_back(sp);
+    }
+  }
 
   if (ignore_merges_) {
     std::string mapped;
     mapped.reserve(utf8.size() * 2);
     for (unsigned char b : utf8) mapped.append(k_byte_table.bytes[b].data(), k_byte_table.len[b]);
     if (const auto it = vocab_.find(std::string_view(mapped)); it != vocab_.end()) {
-      out.push_back(it->second);
+      out.push_back(TokenSpan{it->second, cp_spans.front().first, cp_spans.back().second});
       return;
     }
   }
 
-  std::vector<std::int32_t> symbols;
+  std::vector<TokenSpan> symbols;
   symbols.reserve(utf8.size());
-  for (unsigned char b : utf8) {
-    const std::int32_t id = byte_ids_[b];
+  for (std::size_t k = 0; k < utf8.size(); ++k) {
+    const std::int32_t id = byte_ids_[static_cast<unsigned char>(utf8[k])];
     if (id < 0) throw std::runtime_error("tokenizer: GPT-2 byte token missing from vocab");
-    symbols.push_back(id);
+    symbols.push_back(TokenSpan{id, byte_spans[k].first, byte_spans[k].second});
   }
-  merge_symbols(symbols, out);
+  merge_symbol_spans(symbols, out);
 }
 
-void Tokenizer::encode_sp_piece(std::string_view piece, std::vector<std::int32_t>& out) const {
+void Tokenizer::encode_sp_piece_spans(std::string_view piece, std::span<const ByteSpan> byte_spans,
+                                      std::vector<TokenSpan>& out) const {
   if (piece.empty()) return;
   if (ignore_merges_) {
     if (const auto it = vocab_.find(piece); it != vocab_.end()) {
-      out.push_back(it->second);
+      out.push_back(TokenSpan{it->second, byte_spans.front().first, byte_spans.back().second});
       return;
     }
   }
 
-  std::vector<std::int32_t> symbols;
+  std::vector<TokenSpan> symbols;
   symbols.reserve(piece.size());
-  const auto push_unk = [&]() {
+  const auto push_unk = [&](ByteSpan sp) {
     if (!unk_id_) throw std::runtime_error("tokenizer: unknown symbol with no unk_token");
-    if (!fuse_unk_ || symbols.empty() || symbols.back() != *unk_id_) symbols.push_back(*unk_id_);
+    if (fuse_unk_ && !symbols.empty() && symbols.back().id == *unk_id_) {
+      symbols.back().byte_end = std::max(symbols.back().byte_end, sp.second);
+    } else {
+      symbols.push_back(TokenSpan{*unk_id_, sp.first, sp.second});
+    }
   };
-  const auto push_byte = [&](std::uint8_t b) {
-    if (config_.byte_fallback && byte_ids_[b] >= 0) symbols.push_back(byte_ids_[b]);
-    else push_unk();
+  const auto push_byte = [&](std::uint8_t b, ByteSpan sp) {
+    if (config_.byte_fallback && byte_ids_[b] >= 0) symbols.push_back(TokenSpan{byte_ids_[b], sp.first, sp.second});
+    else push_unk(sp);
   };
 
   const auto* p = reinterpret_cast<const std::uint8_t*>(piece.data());
@@ -520,70 +585,112 @@ void Tokenizer::encode_sp_piece(std::string_view piece, std::vector<std::int32_t
   for (std::size_t i = 0; i < n;) {
     const std::size_t clen = decode_utf8_step(p + i, n - i).len;
     if (clen > 0) {
+      const ByteSpan sp{byte_spans[i].first, byte_spans[i + clen - 1].second};
       if (const auto it = vocab_.find(piece.substr(i, clen)); it != vocab_.end()) {
-        symbols.push_back(it->second);
+        symbols.push_back(TokenSpan{it->second, sp.first, sp.second});
       } else if (config_.byte_fallback) {
-        for (std::size_t k = 0; k < clen; ++k) push_byte(p[i + k]);
+        for (std::size_t k = 0; k < clen; ++k) push_byte(p[i + k], byte_spans[i + k]);
       } else {
-        push_unk();
+        push_unk(sp);
       }
       i += clen;
     } else {
-      push_byte(p[i]);
+      push_byte(p[i], byte_spans[i]);
       ++i;
     }
   }
-  merge_symbols(symbols, out);
+  merge_symbol_spans(symbols, out);
 }
 
-void Tokenizer::encode_chunk(std::string_view chunk, bool is_first_chunk, std::vector<std::int32_t>& out) const {
+void Tokenizer::encode_chunk_spans(std::string_view chunk, std::uint32_t base_offset, bool is_first_chunk,
+                                   std::vector<TokenSpan>& out) const {
   if (chunk.empty()) return;
   if (config_.pre_tokenizer == PreTokenizer::gpt2_bpe) {
     std::vector<std::uint32_t> cps;
+    std::vector<ByteSpan> cp_spans;
     if (apply_nfc_) {
-      cps = nfc(chunk);
+      nfc_with_spans(chunk, base_offset, cps, cp_spans);
     } else {
       cps.reserve(chunk.size());
-      decode_utf8(chunk, cps);
+      cp_spans.reserve(chunk.size());
+      decode_utf8_spans(chunk, base_offset, cps, cp_spans);
     }
-    pretokenize(cps, [&](std::span<const std::uint32_t> tok) { encode_gpt2_piece(tok, out); });
+    pretokenize(cps, config_.isolate_cjk, [&](std::size_t beg, std::size_t len) {
+      encode_gpt2_piece_spans(std::span<const std::uint32_t>(cps).subspan(beg, len),
+                              std::span<const ByteSpan>(cp_spans).subspan(beg, len), out);
+    });
     return;
   }
 
   std::string nfc_buf;
+  std::vector<ByteSpan> src_spans;
   std::string_view src = chunk;
   if (apply_nfc_) {
-    const auto cps = nfc(chunk);
+    std::vector<std::uint32_t> cps;
+    std::vector<ByteSpan> cp_spans;
+    nfc_with_spans(chunk, base_offset, cps, cp_spans);
     nfc_buf.reserve(chunk.size());
-    for (std::uint32_t cp : cps) append_utf8(cp, nfc_buf);
+    src_spans.reserve(chunk.size());
+    for (std::size_t k = 0; k < cps.size(); ++k) {
+      const std::size_t before = nfc_buf.size();
+      append_utf8(cps[k], nfc_buf);
+      const std::size_t len = nfc_buf.size() - before;
+      const ByteSpan sp = cp_spans[k];
+      if (len == static_cast<std::size_t>(sp.second - sp.first)) {
+        for (std::size_t j = 0; j < len; ++j)
+          src_spans.emplace_back(sp.first + static_cast<std::uint32_t>(j),
+                                 sp.first + static_cast<std::uint32_t>(j + 1));
+      } else {
+        for (std::size_t j = 0; j < len; ++j) src_spans.push_back(sp);
+      }
+    }
     src = nfc_buf;
+  } else {
+    src_spans.reserve(chunk.size());
+    for (std::size_t k = 0; k < chunk.size(); ++k)
+      src_spans.emplace_back(base_offset + static_cast<std::uint32_t>(k),
+                             base_offset + static_cast<std::uint32_t>(k + 1));
   }
 
   const bool prepend = prepend_metaspace_ == PrependMetaspace::always ||
                        (prepend_metaspace_ == PrependMetaspace::first && is_first_chunk);
   if (!prepend && !replace_space_with_metaspace_) {
-    encode_sp_piece(src, out);
+    encode_sp_piece_spans(src, src_spans, out);
     return;
   }
 
   std::string normalized;
-  normalized.reserve(src.size() + (prepend ? k_metaspace.size() : 0));
-  if (prepend) normalized.append(k_metaspace);
+  std::vector<ByteSpan> norm_spans;
+  const std::size_t extra = prepend ? k_metaspace.size() : 0;
+  normalized.reserve(src.size() + extra);
+  norm_spans.reserve(src.size() + extra);
+  if (prepend) {
+    normalized.append(k_metaspace);
+    for (std::size_t j = 0; j < k_metaspace.size(); ++j) norm_spans.emplace_back(base_offset, base_offset);
+  }
   if (replace_space_with_metaspace_) {
-    for (char c : src) {
-      if (c == ' ') normalized.append(k_metaspace);
-      else normalized.push_back(c);
+    for (std::size_t k = 0; k < src.size(); ++k) {
+      if (src[k] == ' ') {
+        normalized.append(k_metaspace);
+        for (std::size_t j = 0; j < k_metaspace.size(); ++j) norm_spans.push_back(src_spans[k]);
+      } else {
+        normalized.push_back(src[k]);
+        norm_spans.push_back(src_spans[k]);
+      }
     }
   } else {
     normalized.append(src);
+    norm_spans.insert(norm_spans.end(), src_spans.begin(), src_spans.end());
   }
-  encode_sp_piece(normalized, out);
+  encode_sp_piece_spans(normalized, norm_spans, out);
 }
 
-std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t max_tokens) const {
-  std::vector<std::int32_t> out;
+std::vector<TokenSpan> Tokenizer::encode_with_offsets(std::string_view text, std::size_t max_tokens) const {
+  if (text.size() > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()))
+    throw std::runtime_error("tokenizer: input exceeds uint32 byte offset limit");
+  std::vector<TokenSpan> out;
   out.reserve(text.size() / 3 + 2);
-  if (config_.add_bos_token && config_.bos_id) out.push_back(*config_.bos_id);
+  if (config_.add_bos_token && config_.bos_id) out.push_back(TokenSpan{*config_.bos_id, 0u, 0u});
 
   if (!text.empty()) {
     std::size_t chunk_start = 0;
@@ -600,8 +707,11 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t m
           }
         }
         if (hit) {
-          encode_chunk(text.substr(chunk_start, i - chunk_start), chunk_start == 0, out);
-          out.push_back(hit->second);
+          encode_chunk_spans(text.substr(chunk_start, i - chunk_start), static_cast<std::uint32_t>(chunk_start),
+                             chunk_start == 0, out);
+          const auto tok_beg = static_cast<std::uint32_t>(i);
+          const auto tok_end = static_cast<std::uint32_t>(i + hit->first.size());
+          out.push_back(TokenSpan{hit->second, tok_beg, tok_end});
           i += hit->first.size();
           chunk_start = i;
           continue;
@@ -609,10 +719,18 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t m
       }
       ++i;
     }
-    encode_chunk(text.substr(chunk_start), chunk_start == 0, out);
+    encode_chunk_spans(text.substr(chunk_start), static_cast<std::uint32_t>(chunk_start), chunk_start == 0, out);
   }
 
   if (max_tokens > 0 && out.size() > max_tokens) out.resize(max_tokens);
+  return out;
+}
+
+std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t max_tokens) const {
+  const std::vector<TokenSpan> spans = encode_with_offsets(text, max_tokens);
+  std::vector<std::int32_t> out;
+  out.reserve(spans.size());
+  for (const TokenSpan& s : spans) out.push_back(s.id);
   return out;
 }
 

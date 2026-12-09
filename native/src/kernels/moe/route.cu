@@ -248,10 +248,9 @@ sigmoid_topk_kernel(const float* __restrict__ logits, const float* __restrict__ 
   if (tid == 0) {
     float sum = 0.0f;
     for (int r = 0; r < top_k; ++r) sum += picked_s[r];
-    const float scale = weight_scale / (sum + 1e-20f);
     for (int r = 0; r < top_k; ++r) {
       irow[r] = picked[r];
-      wrow[r] = picked_s[r] * scale;
+      wrow[r] = (sum > 0.0f) ? ((picked_s[r] / sum) * weight_scale) : 0.0f;
       if (counts != nullptr) atomicAdd(&counts[picked[r]], 1);
     }
   }
@@ -259,8 +258,8 @@ sigmoid_topk_kernel(const float* __restrict__ logits, const float* __restrict__ 
 
 template <int kFixedTopK>
 __global__ void __launch_bounds__(kFixedTopK > 0 ? 512 : 256)
-combine_vec_kernel(const uint4* __restrict__ down, const float* __restrict__ wts, int row_u4, int top_k,
-                   uint4* __restrict__ out) {
+combine_vec_kernel(const uint4* __restrict__ down, const float* __restrict__ wts, int row_u4, int out_row_u4,
+                   int top_k, uint4* __restrict__ out) {
   constexpr bool k_fixed = kFixedTopK > 0;
   const int k_n = k_fixed ? kFixedTopK : top_k;
   const int t = static_cast<int>(blockIdx.x);
@@ -285,7 +284,7 @@ combine_vec_kernel(const uint4* __restrict__ down, const float* __restrict__ wts
 
   const std::size_t stride = static_cast<std::size_t>(row_u4);
   const uint4* t_base = down + static_cast<std::size_t>(t) * k_n * stride;
-  uint4* dst_row = out + static_cast<std::size_t>(t) * stride;
+  uint4* dst_row = out + static_cast<std::size_t>(t) * static_cast<std::size_t>(out_row_u4);
 
   for (int c = static_cast<int>(threadIdx.x); c < row_u4; c += static_cast<int>(blockDim.x)) {
     const uint4* base = t_base + c;
@@ -323,13 +322,13 @@ combine_vec_kernel(const uint4* __restrict__ down, const float* __restrict__ wts
 }
 
 __global__ void __launch_bounds__(256)
-combine_scalar_kernel(const __nv_bfloat16* __restrict__ down, const float* __restrict__ wts, int hidden, int top_k,
-                      __nv_bfloat16* __restrict__ out) {
+combine_scalar_kernel(const __nv_bfloat16* __restrict__ down, const float* __restrict__ wts, int hidden,
+                      int out_row_stride, int top_k, __nv_bfloat16* __restrict__ out) {
   const int t = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const float* tw = wts + static_cast<std::size_t>(t) * top_k;
   const __nv_bfloat16* base = down + static_cast<std::size_t>(t) * top_k * hidden;
-  __nv_bfloat16* dst = out + static_cast<std::size_t>(t) * hidden;
+  __nv_bfloat16* dst = out + static_cast<std::size_t>(t) * out_row_stride;
   for (int c = tid; c < hidden; c += 256) {
     float acc = 0.0f;
     for (int k = 0; k < top_k; ++k) {
@@ -394,31 +393,39 @@ void route(const std::int32_t* idx, int tokens, const RouteWork& work, cudaStrea
 }
 
 void combine(const __nv_bfloat16* down, const float* wts, int tokens, __nv_bfloat16* out, cudaStream_t stream,
-             const Shape& shape) {
+             const Shape& shape, int out_row_stride) {
   H3_CHECK(tokens >= 0, "moe::combine: negative tokens");
   if (tokens == 0) return;
   H3_CHECK(shape.hidden > 0 && shape.top_k > 0, "moe::combine: invalid shape");
+  H3_CHECK(out_row_stride == 0 || out_row_stride >= shape.hidden, "moe::combine: out_row_stride < hidden");
   H3_CHECK(down != nullptr && wts != nullptr && out != nullptr, "moe::combine: null pointer");
+  const int eff_out_stride = out_row_stride > 0 ? out_row_stride : shape.hidden;
   const std::size_t down_bytes = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(shape.top_k) *
                                  static_cast<std::size_t>(shape.hidden) * sizeof(__nv_bfloat16);
   const std::size_t wts_bytes = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(shape.top_k) * sizeof(float);
-  const std::size_t out_bytes = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(shape.hidden) * sizeof(__nv_bfloat16);
+  const std::size_t out_bytes =
+      (static_cast<std::size_t>(tokens - 1) * static_cast<std::size_t>(eff_out_stride) +
+       static_cast<std::size_t>(shape.hidden)) *
+      sizeof(__nv_bfloat16);
   H3_CHECK(!h3::overlaps(out, out_bytes, down, down_bytes) && !h3::overlaps(out, out_bytes, wts, wts_bytes),
              "moe::combine: out overlaps down or wts");
-  const bool vec_ok = ((shape.hidden & 7) == 0) && ((reinterpret_cast<std::uintptr_t>(down) & 15u) == 0u) &&
+  const bool vec_ok = ((shape.hidden & 7) == 0) && ((eff_out_stride & 7) == 0) &&
+                      ((reinterpret_cast<std::uintptr_t>(down) & 15u) == 0u) &&
                       ((reinterpret_cast<std::uintptr_t>(out) & 15u) == 0u);
   if (vec_ok) {
     const int row_u4 = shape.hidden >> 3;
+    const int out_row_u4 = eff_out_stride >> 3;
     if (shape.top_k == k_topk8 && ((reinterpret_cast<std::uintptr_t>(wts) & 15u) == 0u)) {
       const unsigned blk = (row_u4 <= 512 && (row_u4 & 31) == 0) ? static_cast<unsigned>(row_u4) : 256u;
       combine_vec_kernel<k_topk8><<<static_cast<unsigned>(tokens), blk, 0, stream>>>(
-          reinterpret_cast<const uint4*>(down), wts, row_u4, k_topk8, reinterpret_cast<uint4*>(out));
+          reinterpret_cast<const uint4*>(down), wts, row_u4, out_row_u4, k_topk8, reinterpret_cast<uint4*>(out));
     } else {
       combine_vec_kernel<0><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
-          reinterpret_cast<const uint4*>(down), wts, row_u4, shape.top_k, reinterpret_cast<uint4*>(out));
+          reinterpret_cast<const uint4*>(down), wts, row_u4, out_row_u4, shape.top_k, reinterpret_cast<uint4*>(out));
     }
   } else {
-    combine_scalar_kernel<<<static_cast<unsigned>(tokens), 256, 0, stream>>>(down, wts, shape.hidden, shape.top_k, out);
+    combine_scalar_kernel<<<static_cast<unsigned>(tokens), 256, 0, stream>>>(down, wts, shape.hidden, eff_out_stride,
+                                                                             shape.top_k, out);
   }
   CUDA_CHECK(cudaGetLastError());
 }

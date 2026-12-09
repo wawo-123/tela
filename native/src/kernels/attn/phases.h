@@ -68,23 +68,34 @@ struct Shape {
   int warps = 4, stages = 2;
 };
 
+struct DenseExtra {
+  int kv_heads = 0;
+  const float* attn_sinks = nullptr;
+  const std::int32_t* tile_offsets = nullptr;
+  const std::int32_t* tile_keys = nullptr;
+  bool listed_per_head = false;
+  const std::uint64_t* tile_valid_mask = nullptr;
+};
+
 Source source(const Args& args, int queries);
 
-Shape pick_shape(Path path, const Device& device);
+Shape pick_shape(Path path, const Device& device, int listed_q_tile_rows = 0);
 std::size_t dense_bytes(Path path, int rows, int heads);
 DenseOperands carve_dense(Path path, void* workspace, int rows, int heads);
 void prepare_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
-                   cudaStream_t stream);
+                   cudaStream_t stream, const std::uint64_t* tile_valid_mask = nullptr, bool center_v = true);
 void run_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
-               Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads = 0, int kv_rows = 0);
+               Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads = 0, int kv_rows = 0,
+               const DenseExtra& extra = {});
 
 void prepare_dense_fp4_120a(const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
-                            Fp4PvMode pv_mode, cudaStream_t stream);
+                            Fp4PvMode pv_mode, cudaStream_t stream, const std::uint64_t* tile_valid_mask = nullptr,
+                            bool center_v = true);
 void run_dense_fp4_120a(const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
                         Shape shape, Fp4PvMode pv_mode, __nv_bfloat16* out, cudaStream_t stream, int out_heads = 0,
-                        int kv_rows = 0);
+                        int kv_rows = 0, const DenseExtra& extra = {});
 void repack_dense_int8_to_fp4_120a(const DenseOperands& ops, int rows, int heads, cudaStream_t stream);
-Shape pick_fp4_shape_120a(const Device& device, Fp4PvMode pv_mode);
+Shape pick_fp4_shape_120a(const Device& device, Fp4PvMode pv_mode, int listed_q_tile_rows = 0);
 
 struct SparkArgs {
   int rows = 0, heads = 0;
@@ -92,6 +103,7 @@ struct SparkArgs {
   float topk = 0;
   const std::int32_t* query_permutation = nullptr;
   const std::int32_t* key_permutation = nullptr;
+  const float* attn_sinks = nullptr;
 };
 
 std::size_t spark_bytes(int rows, int heads);

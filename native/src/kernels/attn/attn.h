@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string_view>
 #include <utility>
 
@@ -49,8 +50,10 @@ struct Plan {
   float topk = 0, tau = 0;
   const std::int32_t* query_permutation = nullptr;
   const std::int32_t* key_permutation = nullptr;
-  std::int32_t* tile_offsets = nullptr;
-  std::int32_t* tile_keys = nullptr;
+  const std::int32_t* tile_offsets = nullptr;
+  const std::int32_t* tile_keys = nullptr;
+  bool listed_per_head = false;
+  int listed_q_tile_rows = tile;
   Rows rows;
 };
 
@@ -77,9 +80,15 @@ struct Args {
   const __nv_bfloat16* v = nullptr;
   long long q_row_stride = 0, kv_row_stride = 0;
   int kv_rows = 0;
+  int kv_heads = 0;
+  const float* attn_sinks = nullptr;
+  const std::uint64_t* tile_valid_mask = nullptr;
 };
 
-std::size_t workspace_bytes(Path path, int rows, int heads, int kv_rows = 0);
+std::size_t workspace_bytes(Path path, int rows, int heads, int kv_rows = 0, int kv_heads = 0, Keys keys = Keys::all);
+
+void validate_listed_tiles(std::span<const std::int32_t> offsets, std::span<const std::int32_t> keys, int q_tiles,
+                           int kv_tiles);
 
 void attend(const Args& args, const Plan& plan, cudaStream_t stream);
 

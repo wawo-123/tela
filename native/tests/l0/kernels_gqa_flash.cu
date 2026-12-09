@@ -515,11 +515,9 @@ void test_sage_negative_guards(const gpu::Facts& facts) {
   {
     auto a = make_args();
     auto p = make_plan();
-    a.kv_rows = k_q;
     p.keys = attn::Keys::routed;
-    p.order = dord.ptr;
     require(!error_of([&] { attn::attend(a, p, nullptr); }).empty(),
-            "attend must reject Keys::routed with Input::normed");
+            "attend must reject Keys::routed with kv_rows != rows");
   }
   {
     auto a = make_args();

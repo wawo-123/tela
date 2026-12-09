@@ -599,7 +599,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
   } else {
     out.attn_ws = attn::workspace_bytes(precision.dense, rows, heads);
     if (attention.variant == plan::Variant::spark)
-      out.attn_ws = std::max(out.attn_ws, attn::workspace_bytes(precision.sparse, rows, heads));
+      out.attn_ws = std::max(out.attn_ws, attn::workspace_bytes(precision.sparse, rows, heads, 0, 0, attn::Keys::routed));
   }
   out.attn_ws = round_up(out.attn_ws, std::size_t(256));
 
