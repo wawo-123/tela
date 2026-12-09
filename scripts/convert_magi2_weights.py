@@ -73,14 +73,22 @@ def _round_up(val: int, align: int) -> int:
     return ((val + align - 1) // align) * align
 
 
-def _tensor_bytes(t: Any) -> bytes:
+_WRITE_CHUNK_BYTES = 64 * 1024 * 1024
+
+
+def _write_tensor_bytes(fp: Any, t: Any, expected_nbytes: int, name: str) -> None:
     if sys.byteorder != "little":
         raise RuntimeError("convert_magi2_weights.py requires a little-endian host")
     c = t.detach().cpu().contiguous()
     nbytes = c.numel() * c.element_size()
-    if nbytes == 0:
-        return b""
-    return ctypes.string_at(c.data_ptr(), nbytes)
+    if nbytes != expected_nbytes:
+        raise ValueError(f"{name}: byte size mismatch {nbytes} != {expected_nbytes}")
+    base = c.data_ptr()
+    pos = 0
+    while pos < nbytes:
+        chunk = min(_WRITE_CHUNK_BYTES, nbytes - pos)
+        fp.write(ctypes.string_at(base + pos, chunk))
+        pos += chunk
 
 
 def _read_st_header(st_path: Path) -> tuple[dict[str, Any], int]:
@@ -399,10 +407,7 @@ def _stream_write_safetensors(
                 if transpose_moe:
                     tensor = tensor.transpose(1, 2).contiguous()
                 if not do_q:
-                    raw = _tensor_bytes(tensor)
-                    if len(raw) != specs[0].nbytes:
-                        raise ValueError(f"{src_t.name}: byte size mismatch {len(raw)} != {specs[0].nbytes}")
-                    fp.write(raw)
+                    _write_tensor_bytes(fp, tensor, specs[0].nbytes, src_t.name)
                 else:
                     wt = tensor.to(dev, non_blocking=False)
                     if quant == "int8":
@@ -414,10 +419,7 @@ def _stream_write_safetensors(
                     else:
                         raise ValueError(f"unsupported quant: {quant}")
                     for sp, out_t in zip(specs, outs):
-                        raw = _tensor_bytes(out_t)
-                        if len(raw) != sp.nbytes:
-                            raise ValueError(f"{sp.name}: byte size mismatch {len(raw)} != {sp.nbytes}")
-                        fp.write(raw)
+                        _write_tensor_bytes(fp, out_t, sp.nbytes, sp.name)
                     del wt, outs
                 del tensor
                 if (idx + 1) % 100 == 0 or idx + 1 == len(plan):
