@@ -123,11 +123,15 @@ void test_fused_ops(bool break_swiglu_quant, bool fast = false) {
     require(p.t_rel < 2.0e-3 && p.y_rel < 1.0e-3, "multiply_swiglu_quantize lora_t/fc2 mismatch");
   }
 
-  const std::vector<int> r_list = fast ? std::vector<int>{32} : std::vector<int>{32, 0};
-  for (int r_fc1 : r_list) {
-    const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::base, fast ? 33 : 277, 256, 256, 256, r_fc1, 32, 256);
-    std::printf("  [multiply_swiglu_quantize g=256 r_fc1=%d] lora_t_rel=%.3e fc2_y_rel=%.3e\n", r_fc1, p.t_rel, p.y_rel);
-    require(p.t_rel < 3.0e-3 && p.y_rel < 3.0e-3, "multiply_swiglu_quantize g=256 mismatch");
+  if (linear::swiglu_quant_supported(linear::Format::int4, linear::Path::base, 256)) {
+    const std::vector<int> r_list = fast ? std::vector<int>{32} : std::vector<int>{32, 0};
+    for (int r_fc1 : r_list) {
+      const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::base, fast ? 33 : 277, 256, 256, 256, r_fc1, 32, 256);
+      std::printf("  [multiply_swiglu_quantize g=256 r_fc1=%d] lora_t_rel=%.3e fc2_y_rel=%.3e\n", r_fc1, p.t_rel, p.y_rel);
+      require(p.t_rel < 3.0e-3 && p.y_rel < 3.0e-3, "multiply_swiglu_quantize g=256 mismatch");
+    }
+  } else {
+    std::printf("  [multiply_swiglu_quantize g=256] skipped (opt-in SMEM < 99584 B)\n");
   }
 }
 

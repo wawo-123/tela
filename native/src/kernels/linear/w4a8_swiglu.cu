@@ -9,7 +9,7 @@ constexpr int kRank32 = 32;
 constexpr std::size_t kSwiGLUBaseSmem = sizeof(SmemMain) + kBM * 128 * sizeof(__nv_bfloat16) + kBM * sizeof(__half);
 constexpr std::size_t kSwiGLUSmem = kSwiGLUBaseSmem + 128;
 static_assert(sizeof(SmemMain) == 67840 && sizeof(SwiGLUBranch) * kMaxSwiGLUBranches <= 128 &&
-              kSwiGLUSmem == 100992 && kSwiGLUSmem <= 101376);
+              kSwiGLUSmem == k_swiglu_quant_smem_bytes && kSwiGLUSmem <= 101376);
 
 template <bool HasBranch, bool EmitAct>
 __global__ void __launch_bounds__(kThreads, 1) swiglu_quant256_r32_kernel(SwiGLUQuantArgs<std::int8_t> a) {

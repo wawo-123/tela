@@ -35,6 +35,7 @@ struct DenseGemm {
 
 bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream);
 void dense_gemm(const DenseGemm& g, cudaStream_t stream);
+void sm75_bf16_dense_gemm(const DenseGemm& g, cudaStream_t stream);
 void sgemm_rm(bool trans_a, bool trans_b, int m, int n, int k, float alpha, const float* a, int lda, const float* b,
               int ldb, float beta, float* c, int ldc, bool use_tf32, void* ws, std::size_t ws_bytes,
               cudaStream_t stream);

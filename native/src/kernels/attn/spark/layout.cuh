@@ -100,12 +100,16 @@ __device__ __forceinline__ void tile_qk(const std::int8_t* k_tile, const uint32_
 }
 
 __device__ __forceinline__ void copy_async16_cached(void* dst, const void* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(uint32_t(__cvta_generic_to_shared(dst))), "l"(src));
+#else
+  *static_cast<uint4*>(dst) = *static_cast<const uint4*>(src);
+#endif
 }
-__device__ __forceinline__ void commit_copies() { asm volatile("cp.async.commit_group;"); }
+__device__ __forceinline__ void commit_copies() { h3::kernels::cp_async_commit(); }
 template <int N>
 __device__ __forceinline__ void wait_copies() {
-  asm volatile("cp.async.wait_group %0;" ::"n"(N));
+  h3::kernels::cp_async_wait<N>();
 }
 
 struct SummaryScratch {

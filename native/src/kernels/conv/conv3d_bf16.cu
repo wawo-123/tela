@@ -555,9 +555,10 @@ void conv3d_bf16(const Conv3dParams& p, cudaStream_t stream) {
   kernels::dispatch_bool(p.nearest_up_2x, [&](auto up_tag) {
     constexpr bool k_up = decltype(up_tag)::value;
     if (p.c_in % 32 == 0) {
-      if (p.c_out % 160 == 0 && total_m >= 16384) {
+      const int smem_optin = kernels::device_smem_per_block_optin();
+      if (p.c_out % 160 == 0 && total_m >= 16384 && smem_optin >= 4 * (128 + 160) * 32 * int(sizeof(__nv_bfloat16))) {
         launch_implicit_gemm<128, 160, 32, 2, 4, 4, 1, k_up>(p, stream);
-      } else if (p.c_out % 128 == 0 && total_m >= 16384) {
+      } else if (p.c_out % 128 == 0 && total_m >= 16384 && smem_optin >= 4 * (128 + 128) * 32 * int(sizeof(__nv_bfloat16))) {
         launch_implicit_gemm<128, 128, 32, 2, 4, 4, 1, k_up>(p, stream);
       } else if ((p.c_out % 128 == 0 || p.c_out % 160 == 0) && total_m >= 4096) {
         bool pick_160 = (p.c_out % 160 == 0) && (p.c_out % 128 != 0);

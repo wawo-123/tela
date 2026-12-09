@@ -69,14 +69,16 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
                       (fc1.w.rank == 0 || fc1.w.rank == 64);
   const bool sq_256 = fc2.w.group_size == 256 && fc2.w.rank == 32 && (fc1.w.rank == 0 || fc1.w.rank == 32) &&
                       (fc2.w.cols % 256 == 0) && (fc1.w.cols % 256 == 0);
-  const bool sq_int8 = swiglu_shape_ok && fc1.format == linear::Format::int8 && !fc1.has_branch() &&
+  const bool sq_hw = linear::swiglu_quant_supported(fc1.format, fc1.path, fc2.w.group_size);
+  const bool sq_int8 = swiglu_shape_ok && sq_hw && fc1.format == linear::Format::int8 && !fc1.has_branch() &&
                        (fc2.in_features() % 256 == 0) && (fc1.in_features() % 16 == 0);
   const bool sq_format_ok = swiglu_shape_ok && fc1.format == linear::Format::int4 &&
                             fc1.w.group_size == fc2.w.group_size && fc2.w.lora_down != nullptr &&
                             fc1.w.bias == nullptr;
   const bool sq_capable =
       mlp.swiglu_quant &&
-      (sq_int8 || (sq_format_ok && ((sq_128 && !fc1.has_branch()) || (sq_256 && branch_fusable(fc1.branch)))));
+      (sq_int8 ||
+       (sq_format_ok && sq_hw && ((sq_128 && !fc1.has_branch()) || (sq_256 && branch_fusable(fc1.branch)))));
   const bool sq_fusable = sq_capable && !c.tap.active() && (sq_int8 || sq_256 || !fc2.has_branch());
   const bool nvfp4_br_swiglu =
       swiglu_shape_ok && fc1.format == linear::Format::nvfp4 && branch_fusable(fc1.branch);
@@ -190,11 +192,12 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
                                 : c.tap.active()                       ? "hessian_capture"
                                 : fc2.has_branch()                     ? "branch_lora"
                                 : chunk_post_fc2                       ? "ref_lora"
+                                : !sq_hw                               ? "small_smem"
                                 : (fc1.format != linear::Format::int4) ? "mode"
                                                                        : "group_rank";
         perf::state().swiglu_quant.hit(false, sq_reason,
-                                       mlp.swiglu_quant && fc1.format == linear::Format::int4 && !c.tap.active() &&
-                                           (sq_256 || !fc2.has_branch()) && !chunk_post_fc2);
+                                       mlp.swiglu_quant && fc1.format == linear::Format::int4 && sq_hw &&
+                                           !c.tap.active() && (sq_256 || !fc2.has_branch()) && !chunk_post_fc2);
       }
       if (fc1.format == linear::Format::nvfp4 && fc1.has_branch()) {
         linear::SwiGLUBranch br[k_max_fused_branches]{};

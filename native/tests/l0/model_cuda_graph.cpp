@@ -502,6 +502,10 @@ void verify_precision_parity(const gpu::Facts& facts, const char* label, linear:
 }
 
 void verify_swiglu_quant_toggle(const gpu::Facts& facts, cudaStream_t stream) {
+  if (!linear::swiglu_quant_supported(linear::Format::int8, linear::Path::base)) {
+    std::printf("swiglu-quant toggle  skipped (requires sm_80+)\n");
+    return;
+  }
   SyntheticDit dit;
   dit.build(facts, linear::Format::int8, linear::Path::base, stream);
   const std::vector<float> sigmas = {1.0f, 0.75f, 0.50f, 0.25f, 0.0f};

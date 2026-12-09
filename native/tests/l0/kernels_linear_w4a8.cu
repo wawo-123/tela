@@ -180,9 +180,11 @@ int main(int argc, char** argv) {
       for (int m : {1, 17}) check_plain(rng, m, 256, 512, 32, 256, false, m == 17);
       check_plain(rng, 33, 256, 256, 32, 64, true);
       check_epilogues_and_norm(rng, 33, 256, 256, 32, 256);
-      const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::w4a8, 33, 256, 256, 256, 32, 32, 256);
-      require(p.q_diffs == 0 && p.y_rel < 1e-3, "w4a8 fast multiply_swiglu_quantize mismatch");
-      check_swiglu_quantize_branch(rng, 33, 256, 256, 256, 32, {32});
+      if (linear::swiglu_quant_supported(linear::Format::int4, linear::Path::w4a8, 256)) {
+        const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::w4a8, 33, 256, 256, 256, 32, 32, 256);
+        require(p.q_diffs == 0 && p.y_rel < 1e-3, "w4a8 fast multiply_swiglu_quantize mismatch");
+        check_swiglu_quantize_branch(rng, 33, 256, 256, 256, 32, {32});
+      }
       return;
     }
     for (int m : {1, 17, 255, 513}) check_plain(rng, m, 256, 512, 32, 256, false, m == 17);
@@ -198,14 +200,18 @@ int main(int argc, char** argv) {
     check_epilogues_and_norm(rng, 145, 512, 512, 64, 128);
     check_epilogues_and_norm(rng, 73, 256, 320, 32, 64);
 
-    for (int r_fc1 : {32, 0}) {
-      const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::w4a8, 277, 512, 512, 256, r_fc1, 32, 256);
-      std::printf("  [PASS] multiply_swiglu_quantize g=256 r_fc1=%d -> q_diffs=%zu y_rel=%.3e\n", r_fc1, p.q_diffs, p.y_rel);
-      require(p.q_diffs == 0 && p.y_rel < 1e-3, "w4a8 multiply_swiglu_quantize mismatch");
-    }
+    if (linear::swiglu_quant_supported(linear::Format::int4, linear::Path::w4a8, 256)) {
+      for (int r_fc1 : {32, 0}) {
+        const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::w4a8, 277, 512, 512, 256, r_fc1, 32, 256);
+        std::printf("  [PASS] multiply_swiglu_quantize g=256 r_fc1=%d -> q_diffs=%zu y_rel=%.3e\n", r_fc1, p.q_diffs, p.y_rel);
+        require(p.q_diffs == 0 && p.y_rel < 1e-3, "w4a8 multiply_swiglu_quantize mismatch");
+      }
 
-    check_swiglu_quantize_branch(rng, 277, 512, 512, 256, 32, {32});
-    check_swiglu_quantize_branch(rng, 277, 512, 512, 256, 0, {16, 48});
+      check_swiglu_quantize_branch(rng, 277, 512, 512, 256, 32, {32});
+      check_swiglu_quantize_branch(rng, 277, 512, 512, 256, 0, {16, 48});
+    } else {
+      std::printf("  [SKIP] multiply_swiglu_quantize g=256 (opt-in SMEM < 100992 B)\n");
+    }
     check_w4a8_vs_w4a4_accuracy_gain(rng);
   });
 }

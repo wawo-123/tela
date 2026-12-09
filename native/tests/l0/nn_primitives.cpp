@@ -390,10 +390,13 @@ void test_linear_mlp_hooks_and_formats(Rng& rng, cudaStream_t stream) {
     require(c.total_bytes() == ws_bytes, label + ": Ctx::over peak != Ctx::measure peak");
     const perf::Fusion& sq = perf::state().swiglu_quant;
     const char* sq_reason = sq.reason.load();
+    const bool sq_hw = linear::swiglu_quant_supported(fmt, path, w_fc2.group_size);
     const bool sq_user_off = sq.off.load() && sq_reason != nullptr && std::string(sq_reason) == "user";
+    const bool sq_hw_off = sq.off.load() && sq_reason != nullptr && std::string(sq_reason) == "small_smem";
     if (linear::is_quantized(fmt))
-      require(sq.seen.load() && (swiglu_quant ? !sq.off.load() : sq_user_off && !sq.warn_off.load()),
-              label + ": swiglu_quant perf must report " + (swiglu_quant ? "ON" : "OFF(user) without a warning"));
+      require(sq.seen.load() && (swiglu_quant ? (sq_hw ? !sq.off.load() : sq_hw_off && !sq.warn_off.load())
+                                              : sq_user_off && !sq.warn_off.load()),
+              label + ": swiglu_quant perf mismatch");
     const auto ref = block_ref_f64(h_host, R, H, F, wn_host, eps, tbl_host, ranges_host, ref_w1, ref_fc1, ref_fc2);
     const auto p = compare_parity(out_h.data(), ref.data(), ref.size(), true);
     require(p.rel_l2 <= rel_bar && p.rms_ratio >= 0.95 && p.rms_ratio <= 1.05,
@@ -410,9 +413,10 @@ void test_linear_mlp_hooks_and_formats(Rng& rng, cudaStream_t stream) {
     const auto split = check_format(fmt, path, w_lin, w_fc1, w_fc2, 32, false, ref_w1, ref_fc1, ref_fc2, rel_bar,
                                     label + " swiglu-quant=off");
     const bool same = std::memcmp(fused.data(), split.data(), fused.size() * sizeof(__nv_bfloat16)) == 0;
-    require(same == fused_bit_exact, label + (fused_bit_exact
-                                                  ? ": fused SwiGLU-quant must stay bit-exact with the split BF16 path"
-                                                  : ": swiglu-quant=off must leave the fused FP32 quantize path"));
+    const bool expect_same = !linear::swiglu_quant_supported(fmt, path, w_fc2.group_size) || fused_bit_exact;
+    require(same == expect_same, label + (expect_same
+                                              ? ": fused SwiGLU-quant must stay bit-exact with the split BF16 path"
+                                              : ": swiglu-quant=off must leave the fused FP32 quantize path"));
   };
 
   {

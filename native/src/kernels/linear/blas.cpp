@@ -258,8 +258,10 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
     auto created = std::make_unique<CachedEntry>();
     Descs& d = created->d;
     const int sm = device_sm(device);
-    const cudaDataType scale_type = (g.compute == CUBLAS_COMPUTE_16F) ? CUDA_R_16F : CUDA_R_32F;
-    check_lt(cublasLtMatmulDescCreate(&d.op, g.compute, scale_type), "cublasLtMatmulDescCreate");
+    const cublasComputeType_t eff_compute =
+        (sm < 80 && g.compute == CUBLAS_COMPUTE_32F_FAST_TF32) ? CUBLAS_COMPUTE_32F : g.compute;
+    const cudaDataType scale_type = (eff_compute == CUBLAS_COMPUTE_16F) ? CUDA_R_16F : CUDA_R_32F;
+    check_lt(cublasLtMatmulDescCreate(&d.op, eff_compute, scale_type), "cublasLtMatmulDescCreate");
     const cublasOperation_t op_w = g.trans_w ? CUBLAS_OP_T : CUBLAS_OP_N;
     const cublasOperation_t op_x = g.trans_x ? CUBLAS_OP_T : CUBLAS_OP_N;
     check_lt(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_w, sizeof(op_w)), "TRANSA");
@@ -301,7 +303,13 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
     algo_cache.emplace(key, std::move(created));
   }
 
-  if (!entry->found) return false;
+  if (!entry->found) {
+    if (device_sm(device) < 80 && g.ab_type == CUDA_R_16BF && g.cd_type == CUDA_R_16BF) {
+      sm75_bf16_dense_gemm(g, stream);
+      return true;
+    }
+    return false;
+  }
   if (g.bias != nullptr) {
     check_lt(cublasLtMatmulDescSetAttribute(entry->d.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &g.bias, sizeof(g.bias)),
              "BIAS_POINTER");

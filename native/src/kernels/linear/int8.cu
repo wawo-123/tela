@@ -2,6 +2,7 @@
 #include "core/math.h"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/launch.cuh"
+#include "kernels/common/mma.cuh"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/convrot.cuh"
 #include "kernels/linear/input.cuh"
@@ -1598,6 +1599,196 @@ void run_gemm(const typename Adapter::Arguments& args, cudaStream_t stream, cons
   CUDA_CHECK(cudaGetLastError());
 }
 
+enum class Sm75Int8Mode : std::uint8_t { plain, gate, dual_swiglu };
+
+union Sm75Int8Smem {
+  struct {
+    alignas(128) std::int8_t a[128 * 80];
+    alignas(128) std::int8_t b[128 * 80];
+  } main;
+  alignas(128) __nv_bfloat16 epi[128 * 136];
+};
+
+__device__ __forceinline__ uint4 load_s8x16_safe(const std::int8_t* ptr, int gk, int k, bool aligned16) {
+  if (aligned16 && gk + 16 <= k) return *reinterpret_cast<const uint4*>(ptr);
+  const int rem = k - gk;
+  auto load_u32 = [&](int off) -> std::uint32_t {
+    std::uint32_t v = 0u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      if (off + i < rem) v |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(ptr[off + i])) << (i * 8);
+    }
+    return v;
+  };
+  return make_uint4(load_u32(0), load_u32(4), load_u32(8), load_u32(12));
+}
+
+template <Sm75Int8Mode Mode>
+__global__ void __launch_bounds__(256)
+    sm75_int8_gemm_kernel(int m, int n, int k, const std::int8_t* __restrict__ a, const float* __restrict__ x_scale,
+                          const std::int8_t* __restrict__ w, const float* __restrict__ w_scale,
+                          const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ y, Gate gate) {
+  __shared__ Sm75Int8Smem sm;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5, lane = tid & 31;
+  const int wm = warp >> 1, wn = warp & 1;
+  const int gid = lane >> 2, t4 = lane & 3;
+  const int bm = static_cast<int>(blockIdx.y) * 128;
+  const int bn = static_cast<int>(blockIdx.x) * (Mode == Sm75Int8Mode::dual_swiglu ? 64 : 128);
+  const int h = n >> 1;
+  const bool k_aligned16 = (k & 15) == 0 && kernels::is_aligned16(a) && kernels::is_aligned16(w);
+
+  std::int32_t acc[2][8][4] = {};
+
+  for (int k0 = 0; k0 < k; k0 += 64) {
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int idx = tid + it * 256;
+      const int r = idx >> 2, c = idx & 3;
+      const int gr = bm + r, gk = k0 + c * 16;
+      const uint4 va = (gr < m && gk < k) ? load_s8x16_safe(a + std::size_t(gr) * k + gk, gk, k, k_aligned16)
+                                          : make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(&sm.main.a[r * 80 + c * 16]) = va;
+
+      int gn = 0;
+      bool valid_n = false;
+      if constexpr (Mode == Sm75Int8Mode::dual_swiglu) {
+        gn = (r < 64) ? (bn + r) : (h + bn + (r - 64));
+        valid_n = (r < 64) ? (bn + r < h) : (bn + (r - 64) < h);
+      } else {
+        gn = bn + r;
+        valid_n = gn < n;
+      }
+      const uint4 vb = (valid_n && gk < k) ? load_s8x16_safe(w + std::size_t(gn) * k + gk, gk, k, k_aligned16)
+                                           : make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(&sm.main.b[r * 80 + c * 16]) = vb;
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      std::uint32_t fa[2][4];
+#pragma unroll
+      for (int mi = 0; mi < 2; ++mi) {
+        const int ra = wm * 32 + mi * 16 + (lane & 15);
+        const int ca = ks * 32 + ((lane >> 4) * 16);
+        kernels::ldmatrix_x4(fa[mi], &sm.main.a[ra * 80 + ca]);
+      }
+#pragma unroll
+      for (int ni2 = 0; ni2 < 4; ++ni2) {
+        const int b_base = (Mode == Sm75Int8Mode::dual_swiglu)
+                               ? ((ni2 < 2) ? (wn * 32 + ni2 * 16) : (64 + wn * 32 + (ni2 - 2) * 16))
+                               : (wn * 64 + ni2 * 16);
+        const int br = b_base + (lane & 7) + ((lane & 16) >> 1);
+        const int bc = ks * 32 + (((lane >> 3) & 1) * 16);
+        std::uint32_t fb[4];
+        kernels::ldmatrix_x4(fb, &sm.main.b[br * 80 + bc]);
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+          kernels::mma_m16n8k32_s8_sat(acc[mi][2 * ni2], fa[mi], fb[0], fb[1]);
+          kernels::mma_m16n8k32_s8_sat(acc[mi][2 * ni2 + 1], fa[mi], fb[2], fb[3]);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if constexpr (Mode == Sm75Int8Mode::dual_swiglu) {
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+      for (int rr = 0; rr < 2; ++rr) {
+        const int gr = bm + wm * 32 + mi * 16 + gid + 8 * rr;
+        if (gr >= m) continue;
+        const float xs = x_scale[gr];
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+          const int gc = bn + wn * 32 + ni * 8 + 2 * t4;
+          if (gc >= h) continue;
+          const float2 wsg = *reinterpret_cast<const float2*>(w_scale + gc);
+          const float2 wsu = *reinterpret_cast<const float2*>(w_scale + h + gc);
+          const float2 bg = bias ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(bias + gc))
+                                 : make_float2(0.f, 0.f);
+          const float2 bu = bias ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(bias + h + gc))
+                                 : make_float2(0.f, 0.f);
+          const float g0 = float(acc[mi][ni][2 * rr]) * xs * wsg.x + bg.x;
+          const float g1 = float(acc[mi][ni][2 * rr + 1]) * xs * wsg.y + bg.y;
+          const float u0 = float(acc[mi][ni + 4][2 * rr]) * xs * wsu.x + bu.x;
+          const float u1 = float(acc[mi][ni + 4][2 * rr + 1]) * xs * wsu.y + bu.y;
+          *reinterpret_cast<__nv_bfloat162*>(y + std::size_t(gr) * h + gc) =
+              __floats2bfloat162_rn(swiglu(g0, u0), swiglu(g1, u1));
+        }
+      }
+    }
+  } else if constexpr (Mode == Sm75Int8Mode::plain) {
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+      for (int rr = 0; rr < 2; ++rr) {
+        const int gr = bm + wm * 32 + mi * 16 + gid + 8 * rr;
+        if (gr >= m) continue;
+        const float xs = x_scale[gr];
+#pragma unroll
+        for (int ni = 0; ni < 8; ++ni) {
+          const int gc = bn + wn * 64 + ni * 8 + 2 * t4;
+          if (gc >= n) continue;
+          const float v0 = float(acc[mi][ni][2 * rr]) * xs * w_scale[gc] + (bias ? __bfloat162float(bias[gc]) : 0.f);
+          if (gc + 1 < n) {
+            const float v1 = float(acc[mi][ni][2 * rr + 1]) * xs * w_scale[gc + 1] +
+                             (bias ? __bfloat162float(bias[gc + 1]) : 0.f);
+            *reinterpret_cast<__nv_bfloat162*>(y + std::size_t(gr) * n + gc) = __floats2bfloat162_rn(v0, v1);
+          } else {
+            y[std::size_t(gr) * n + gc] = __float2bfloat16_rn(v0);
+          }
+        }
+      }
+    }
+  } else {
+    constexpr int k_ld = 136;
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+      for (int rr = 0; rr < 2; ++rr) {
+        const int lr = wm * 32 + mi * 16 + gid + 8 * rr;
+        const int gr = bm + lr;
+        const float xs = (gr < m) ? x_scale[gr] : 0.f;
+#pragma unroll
+        for (int ni = 0; ni < 8; ++ni) {
+          const int lc = wn * 64 + ni * 8 + 2 * t4;
+          const int gc = bn + lc;
+          float v0 = 0.f, v1 = 0.f;
+          if (gc + 1 < n) {
+            v0 = float(acc[mi][ni][2 * rr]) * xs * w_scale[gc] + (bias ? __bfloat162float(bias[gc]) : 0.f);
+            v1 = float(acc[mi][ni][2 * rr + 1]) * xs * w_scale[gc + 1] + (bias ? __bfloat162float(bias[gc + 1]) : 0.f);
+          }
+          *reinterpret_cast<__nv_bfloat162*>(&sm.epi[lr * k_ld + lc]) = __floats2bfloat162_rn(v0, v1);
+        }
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+      const int idx = tid + it * 256;
+      const int r = idx >> 4, c = (idx & 15) * 8;
+      const int gr = bm + r, gc = bn + c;
+      if (gr >= m || gc >= n) continue;
+      const int h_row = gate.begin + gr;
+      const int mod = norm::find_mod(gate.ranges, gate.count, gate.row_mod, h_row);
+      const float* g_ptr = gate.table + std::size_t(mod) * gate.stride + gc;
+      __nv_bfloat16* h_ptr = gate.h + std::size_t(h_row) * n + gc;
+      float yv[8], hv[8], gv[8];
+      unpack_bf16(*reinterpret_cast<const uint4*>(&sm.epi[r * k_ld + c]), yv);
+      unpack_bf16(*reinterpret_cast<const uint4*>(h_ptr), hv);
+      load_floats8(g_ptr, gv);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) hv[j] += yv[j] * gv[j];
+      uint4 out_u;
+      pack_bf16_8(hv, out_u);
+      *reinterpret_cast<uint4*>(h_ptr) = out_u;
+    }
+  }
+}
+
 }
 
 namespace int8 {
@@ -1681,6 +1872,14 @@ void launch_direct_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, const
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
   if (x.rows == 0) return;
+  if (kernels::device_cc() < 80) {
+    const dim3 grid(static_cast<unsigned>((w.rows + 127) / 128), static_cast<unsigned>((x.rows + 127) / 128));
+    sm75_int8_gemm_kernel<Sm75Int8Mode::plain><<<grid, 256, 0, stream>>>(
+        x.rows, w.rows, w.cols, static_cast<const std::int8_t*>(x.codes), x.scale,
+        static_cast<const std::int8_t*>(w.codes), w.scale, w.bias, y, Gate{});
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
   const bool small_l2 = device_l2_bytes() < (32ull << 20);
   if (w.rows >= 16384 && (w.rows % 8 == 0) && (w.cols % 16 == 0) &&
       (reinterpret_cast<std::uintptr_t>(y) % 16 == 0)) {
@@ -1698,6 +1897,14 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
   for (const void* p : {static_cast<const void*>(gate.h), static_cast<const void*>(gate.table)})
     if (reinterpret_cast<std::uintptr_t>(p) % 16 != 0) throw std::invalid_argument("int8 multiply_gate: h and table must be 16-byte aligned");
   if (x.rows == 0) return;
+  if (kernels::device_cc() < 80) {
+    const dim3 grid(static_cast<unsigned>((w.rows + 127) / 128), static_cast<unsigned>((x.rows + 127) / 128));
+    sm75_int8_gemm_kernel<Sm75Int8Mode::gate><<<grid, 256, 0, stream>>>(
+        x.rows, w.rows, w.cols, static_cast<const std::int8_t*>(x.codes), x.scale,
+        static_cast<const std::int8_t*>(w.codes), w.scale, w.bias, nullptr, gate);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
   const int m = x.rows, n = w.rows, k = w.cols;
   if (k % 16 == 0) {
     launch_direct_gemm<true>(x, w, nullptr, gate, device_l2_bytes() < (32ull << 20), stream);
@@ -1725,6 +1932,14 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
   if (w.cols % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu: weight cols must be a multiple of 16");
   if (reinterpret_cast<std::uintptr_t>(y) % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu: output must be 16-byte aligned");
   if (x.rows == 0) return;
+  if (kernels::device_cc() < 80) {
+    const dim3 grid(static_cast<unsigned>((w.rows / 2 + 63) / 64), static_cast<unsigned>((x.rows + 127) / 128));
+    sm75_int8_gemm_kernel<Sm75Int8Mode::dual_swiglu><<<grid, 256, 0, stream>>>(
+        x.rows, w.rows, w.cols, static_cast<const std::int8_t*>(x.codes), x.scale,
+        static_cast<const std::int8_t*>(w.codes), w.scale, w.bias, y, Gate{});
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
   const int m = x.rows, h = w.rows / 2, k = w.cols;
   constexpr std::size_t smem_bytes = sizeof(DualSwiGLU::SharedStorage);
   kernels::configure_smem<dual_swiglu_kernel>(int(smem_bytes));

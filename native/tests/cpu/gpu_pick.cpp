@@ -104,6 +104,7 @@ int main() {
 
     for (const auto& [name, cc, sms, l2, vram_gb, want_prec] :
          std::vector<std::tuple<const char*, int, int, std::size_t, std::size_t, const char*>>{
+             {"rtx2060-6gb", 75, 30, 3, 6, "int8.base.mma_int8.mma_int8"},
              {"rtx3070-8gb", 86, 46, 4, 8, "int8.base.mma_int8.mma_int8"},
              {"rtx4070-12gb", 89, 46, 36, 12, "int8.base.mma_fp8.mma_fp8"},
              {"rtx4080-16gb", 89, 76, 64, 16, "int8.base.mma_fp8.mma_fp8"},

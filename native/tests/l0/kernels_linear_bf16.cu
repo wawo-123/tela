@@ -137,6 +137,28 @@ void check_weight_conversion() {
   std::printf("  weights        %zu values: nearest-even bits, widening exact\n", n);
 }
 
+void check_wide_dynamic_range() {
+  constexpr Shape s{"wide_range", 256, 512, true};
+  const int rows = 73;
+  DeviceBuf<__nv_bfloat16> x(sz(rows, s.k)), w(sz(s.n, s.k)), bias(sz(s.n)), y(sz(rows, s.n));
+  fill(x.ptr, x.count, 31u, 200000.f);
+  fill(w.ptr, w.count, 32u, 1.f / 1024.f);
+  fill(bias.ptr, bias.count, 33u, 100.f);
+  const Weight weight{w.ptr, nullptr, bias.ptr, s.n, s.k};
+  const Coded coded = h3::linear::bf16::quantize(Input::plain, x.ptr, rows, s.k, nullptr, nullptr);
+  h3::linear::bf16::multiply(coded, weight, y.ptr, nullptr);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  const auto out = y.download();
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    const float v = __bfloat162float(out[i]);
+    require(std::isfinite(v), "wide_range produced non-finite output at " + std::to_string(i));
+  }
+  const oracle::Errors e = oracle::compare(x.ptr, w.ptr, bias.ptr, y.ptr, nullptr, rows, s.n, s.k);
+  std::printf("  wide_range     rows=%-5d rel L2 vs FP64: ours %.4e, correctly rounded %.4e (+ spread %.1e)\n", rows,
+              e.a.rel, e.b.rel, e.b.spread);
+  require(e.a.rel <= e.b.rel + e.b.spread, "wide_range error above the floor of a BF16 result");
+}
+
 void check_errors() {
   const Case c(k_shapes[0], 8, 3u);
   require(check::error_of([&] { h3::linear::bf16::multiply({c.x.ptr, nullptr, 8, k_shapes[0].k - 8}, c.weight, c.y.ptr, nullptr); }).find("columns") != std::string::npos,
@@ -178,12 +200,14 @@ int main(int argc, char** argv) {
     if (fast) {
       check_gemm({"fast_small", 256, 512, true}, 37);
       check_gemm({"fast_m1", 256, 512, false}, 1);
+      check_wide_dynamic_range();
       check_swiglu();
       check_errors();
       return;
     }
     for (const Shape& shape : k_shapes)
       for (int rows : {k_crush_rows, 37, 1}) check_gemm(shape, rows);
+    check_wide_dynamic_range();
     check_swiglu();
     check_weight_conversion();
     check_errors();

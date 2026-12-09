@@ -4,6 +4,7 @@
 #include "kernels/linear/nvfp4_format.h"
 #include "kernels/linear/nvfp4_internal.h"
 
+#include <atomic>
 #include <stdexcept>
 
 namespace h3::linear {
@@ -142,6 +143,41 @@ void multiply_swiglu(Format format, Path path, const Coded& x, const Weight& w, 
     case Kind::w4a8: return w4a8::multiply_swiglu(x, w, y, stream);
     case Kind::nvfp4: return nvfp4::multiply_swiglu(x, w, y, stream, path);
   }
+}
+
+bool swiglu_quant_supported(Format format, Path path, int group_size) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return true;
+  }
+  static std::atomic<int> cc_cache[64]{};
+  static std::atomic<int> smem_cache[64]{};
+  int cc = (dev >= 0 && dev < 64) ? cc_cache[dev].load(std::memory_order_relaxed) : 0;
+  int smem = (dev >= 0 && dev < 64) ? smem_cache[dev].load(std::memory_order_relaxed) : 0;
+  if (cc == 0 || smem == 0) {
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return true;
+    }
+    cc = major * 10 + minor;
+    if (dev >= 0 && dev < 64) {
+      cc_cache[dev].store(cc, std::memory_order_relaxed);
+      smem_cache[dev].store(smem, std::memory_order_relaxed);
+    }
+  }
+  switch (kind_of(format, path)) {
+    case Kind::int8: return cc >= 80;
+    case Kind::int4:
+      return smem >= int(group_size == 128 ? int4::k_swiglu_quant128_smem_bytes : int4::k_swiglu_quant256_smem_bytes);
+    case Kind::w4a8: return smem >= int(w4a8::k_swiglu_quant_smem_bytes);
+    case Kind::bf16:
+    case Kind::nvfp4: return false;
+  }
+  unreachable();
 }
 
 void quantize_weight(Format format, const float* w, std::optional<std::uint64_t> seed, const Weight& out, cudaStream_t stream) {

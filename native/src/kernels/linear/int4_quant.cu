@@ -1186,7 +1186,8 @@ Coded quantize_norm_impl(const Norm& norm, __nv_bfloat16* x, int begin, int rows
     const bool fused_128 = !ActS8 && grp == 128 && w.rank == 64 && w.lora_down != nullptr;
     if (grp == 256 && w.rank == 32 && w.lora_down != nullptr) {
       auto launch_q256 = [&]<bool Res, bool Emit>() {
-        const bool use_g21 = (cols <= 21 * 256) && (Res || Emit || device_l2_bytes() >= (32ull << 20));
+        const bool use_g21 = (cols <= 21 * 256) && (Res || Emit || device_l2_bytes() >= (32ull << 20)) &&
+                             kernels::device_smem_per_block_optin() >= int(kNormG21Smem);
         if (use_g21) {
           configure_smem<fused_q256_norm_lora_down_r32_g21_kernel<ActS8, Res, Emit>, true>(int(kNormG21Smem));
           const int num_tiles = (rows + 15) / 16;
