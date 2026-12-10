@@ -391,8 +391,9 @@ void test_linear_mlp_hooks_and_formats(Rng& rng, cudaStream_t stream) {
     const perf::Fusion& sq = perf::state().swiglu_quant;
     const char* sq_reason = sq.reason.load();
     const bool sq_hw = linear::swiglu_quant_supported(fmt, path, w_fc2.group_size);
+    const char* sq_hw_tag = linear::swiglu_quant_gate_tag(linear::swiglu_quant_gate(fmt, path, w_fc2.group_size));
     const bool sq_user_off = sq.off.load() && sq_reason != nullptr && std::string(sq_reason) == "user";
-    const bool sq_hw_off = sq.off.load() && sq_reason != nullptr && std::string(sq_reason) == "small_smem";
+    const bool sq_hw_off = sq.off.load() && sq_reason != nullptr && std::string(sq_reason) == sq_hw_tag;
     if (linear::is_quantized(fmt))
       require(sq.seen.load() && (swiglu_quant ? (sq_hw ? !sq.off.load() : sq_hw_off && !sq.warn_off.load())
                                               : sq_user_off && !sq.warn_off.load()),

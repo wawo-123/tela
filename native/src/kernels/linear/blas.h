@@ -9,6 +9,8 @@
 namespace h3::linear {
 
 std::size_t device_l2_bytes(int dev = -1);
+int device_sm(int dev = -1);
+int device_smem_optin_bytes(int dev = -1);
 
 struct DenseGemm {
   const void* w = nullptr;

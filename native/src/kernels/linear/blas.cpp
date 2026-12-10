@@ -82,20 +82,6 @@ constexpr std::size_t k_max_cached_algos = 1024;
 constexpr int k_max_heuristics = 16;
 constexpr int k_max_devices = 64;
 
-int device_sm(int dev) {
-  static std::atomic<int> cache[k_max_devices]{};
-  if (dev >= 0 && dev < k_max_devices) {
-    const int hit = cache[dev].load(std::memory_order_relaxed);
-    if (hit != 0) return hit;
-  }
-  int major = 0, minor = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
-  CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
-  const int sm = major * 10 + minor;
-  if (dev >= 0 && dev < k_max_devices) cache[dev].store(sm, std::memory_order_relaxed);
-  return sm;
-}
-
 bool is_fp8(cudaDataType t) {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 11080
   return t == CUDA_R_8F_E4M3 || t == CUDA_R_8F_E5M2;
@@ -215,6 +201,47 @@ bool select_algo(cublasLtHandle_t lt, int sm, const DenseGemm& g, const Descs& d
   return true;
 }
 
+}
+
+namespace {
+
+int resolve_device(int dev) {
+  if (dev >= 0) return dev;
+  int cur = 0;
+  CUDA_CHECK(cudaGetDevice(&cur));
+  return cur;
+}
+
+}  // namespace
+
+int device_sm(int dev) {
+  constexpr int k_max = 64;
+  static std::atomic<int> cache[k_max]{};
+  dev = resolve_device(dev);
+  if (dev >= 0 && dev < k_max) {
+    const int hit = cache[dev].load(std::memory_order_relaxed);
+    if (hit != 0) return hit;
+  }
+  int major = 0, minor = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+  const int sm = major * 10 + minor;
+  if (dev >= 0 && dev < k_max) cache[dev].store(sm, std::memory_order_relaxed);
+  return sm;
+}
+
+int device_smem_optin_bytes(int dev) {
+  constexpr int k_max = 64;
+  static std::atomic<int> cache[k_max]{};
+  dev = resolve_device(dev);
+  if (dev >= 0 && dev < k_max) {
+    const int hit = cache[dev].load(std::memory_order_relaxed);
+    if (hit != 0) return hit;
+  }
+  int bytes = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+  if (dev >= 0 && dev < k_max) cache[dev].store(bytes, std::memory_order_relaxed);
+  return bytes;
 }
 
 std::size_t device_l2_bytes(int dev) {

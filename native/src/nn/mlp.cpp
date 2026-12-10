@@ -69,7 +69,8 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
                       (fc1.w.rank == 0 || fc1.w.rank == 64);
   const bool sq_256 = fc2.w.group_size == 256 && fc2.w.rank == 32 && (fc1.w.rank == 0 || fc1.w.rank == 32) &&
                       (fc2.w.cols % 256 == 0) && (fc1.w.cols % 256 == 0);
-  const bool sq_hw = linear::swiglu_quant_supported(fc1.format, fc1.path, fc2.w.group_size);
+  const linear::SwiGLUQuantGate sq_gate = linear::swiglu_quant_gate(fc1.format, fc1.path, fc2.w.group_size);
+  const bool sq_hw = sq_gate == linear::SwiGLUQuantGate::ready;
   const bool sq_int8 = swiglu_shape_ok && sq_hw && fc1.format == linear::Format::int8 && !fc1.has_branch() &&
                        (fc2.in_features() % 256 == 0) && (fc1.in_features() % 16 == 0);
   const bool sq_format_ok = swiglu_shape_ok && fc1.format == linear::Format::int4 &&
@@ -192,7 +193,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
                                 : c.tap.active()                       ? "hessian_capture"
                                 : fc2.has_branch()                     ? "branch_lora"
                                 : chunk_post_fc2                       ? "ref_lora"
-                                : !sq_hw                               ? "small_smem"
+                                : !sq_hw                               ? linear::swiglu_quant_gate_tag(sq_gate)
                                 : (fc1.format != linear::Format::int4) ? "mode"
                                                                        : "group_rank";
         perf::state().swiglu_quant.hit(false, sq_reason,

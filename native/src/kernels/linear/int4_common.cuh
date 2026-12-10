@@ -412,6 +412,9 @@ __device__ __forceinline__ void mma_bf16_m16n8k16(float& d0, float& d1, float& d
 }
 
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
+// Saturating BF16->FP16 staging: DiT residuals reach +-2e5 while FP16 tops out at 65504 (both the max
+// finite value and its BF16 rounding neighbour 65536), so an unclamped conversion feeds Inf into every
+// staged int4/w4a8/LoRA tile. Clamping keeps the tile finite; blas_sm75.cu folds an exact per-stage scale.
 __device__ __forceinline__ uint4 bf16x8_to_f16x8_raw(uint4 raw) {
   const auto* src = reinterpret_cast<const __nv_bfloat162*>(&raw);
   uint4 out;
@@ -419,7 +422,7 @@ __device__ __forceinline__ uint4 bf16x8_to_f16x8_raw(uint4 raw) {
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     const float2 f = __bfloat1622float2(src[i]);
-    dst[i] = __floats2half2_rn(f.x, f.y);
+    dst[i] = __floats2half2_rn(fminf(fmaxf(f.x, -65504.f), 65504.f), fminf(fmaxf(f.y, -65504.f), 65504.f));
   }
   return out;
 }

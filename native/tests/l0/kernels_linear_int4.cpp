@@ -123,6 +123,15 @@ void test_fused_ops(bool break_swiglu_quant, bool fast = false) {
     require(p.t_rel < 2.0e-3 && p.y_rel < 1.0e-3, "multiply_swiglu_quantize lora_t/fc2 mismatch");
   }
 
+  // Regression for the sm_75 staged BF16->FP16 conversion: DiT residuals reach +-2e5 while FP16 tops out at
+  // 65504, so the staged int4 path must keep the tile finite instead of feeding Inf into the MMA.
+  if (linear::swiglu_quant_supported(linear::Format::int4, linear::Path::base, 128)) {
+    const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::base, fast ? 33 : 145, 256, 256, 128, 64, 64,
+                                                       128, false, 2.0e5);
+    std::printf("  [wide_range int4 g=128] lora_t_rel=%.3e fc2_y_rel=%.3e\n", p.t_rel, p.y_rel);
+    require(std::isfinite(p.t_rel) && std::isfinite(p.y_rel), "wide-range int4 staging produced non-finite output");
+  }
+
   if (linear::swiglu_quant_supported(linear::Format::int4, linear::Path::base, 256)) {
     const std::vector<int> r_list = fast ? std::vector<int>{32} : std::vector<int>{32, 0};
     for (int r_fc1 : r_list) {
@@ -131,7 +140,8 @@ void test_fused_ops(bool break_swiglu_quant, bool fast = false) {
       require(p.t_rel < 3.0e-3 && p.y_rel < 3.0e-3, "multiply_swiglu_quantize g=256 mismatch");
     }
   } else {
-    std::printf("  [multiply_swiglu_quantize g=256] skipped (opt-in SMEM < 99584 B)\n");
+    std::printf("  [SKIP] multiply_swiglu_quantize g=256 (opt-in SMEM < %d B)\n",
+                int(linear::int4::k_swiglu_quant256_smem_bytes));
   }
 }
 

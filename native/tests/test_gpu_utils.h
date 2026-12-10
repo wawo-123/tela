@@ -636,10 +636,11 @@ struct SwiGluQuantParity {
 };
 
 inline SwiGluQuantParity check_int4_swiglu_quantize(Rng& rng, h3::linear::Path path, int m, int k_fc1, int n_half,
-                                                    int n_fc2, int r_fc1, int r_fc2, int grp, bool break_codes = false) {
+                                                    int n_fc2, int r_fc1, int r_fc2, int grp, bool break_codes = false,
+                                                    double x_amp = 0.4) {
   const Int4DeviceWeight d_fc1(make_int4_weight(rng, 2 * n_half, k_fc1, r_fc1, grp));
   const Int4DeviceWeight d_fc2(make_int4_weight(rng, n_fc2, n_half, r_fc2, grp));
-  const DeviceBuf<__nv_bfloat16> x_dev(rand_bf16_g4(rng, sz(m, k_fc1), 0.4));
+  const DeviceBuf<__nv_bfloat16> x_dev(rand_bf16_g4(rng, sz(m, k_fc1), x_amp));
   DeviceBuf<std::uint8_t> c1_mem(int4_coded_bytes(path, m, k_fc1, r_fc1, grp));
   const h3::linear::Coded c1 = h3::linear::quantize(h3::linear::Format::int4, path, h3::linear::Input::plain, x_dev.ptr,
                                                     m, k_fc1, c1_mem.ptr, 0, &d_fc1.view);
@@ -665,8 +666,8 @@ inline SwiGluQuantParity check_int4_swiglu_quantize(Rng& rng, h3::linear::Path p
   const std::size_t s_elems = sz(n_half / grp, c_ref.scale_stride), t_elems = sz(m, r_fc2);
   return {count_diffs(download_vec<std::uint8_t>(c_ref.codes, q_bytes), download_vec<std::uint8_t>(c_fus.codes, q_bytes)),
           count_diffs(download_vec<std::uint16_t>(c_ref.group_scale, s_elems), download_vec<std::uint16_t>(c_fus.group_scale, s_elems)),
-          rel_l2(download_vec<__nv_bfloat16>(c_fus.lora_t, t_elems), download_vec<__nv_bfloat16>(c_ref.lora_t, t_elems)),
-          rel_l2(y_fus.download(), y_ref.download())};
+          rel_l2(download_vec<__nv_bfloat16>(c_fus.lora_t, t_elems), download_vec<__nv_bfloat16>(c_ref.lora_t, t_elems), true),
+          rel_l2(y_fus.download(), y_ref.download(), true)};
 }
 
 }

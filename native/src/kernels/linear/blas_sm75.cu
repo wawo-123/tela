@@ -30,6 +30,9 @@ __device__ __forceinline__ uint4 load_bf16x8_slow(const __nv_bfloat16* base, int
   return raw;
 }
 
+// SWAR BF16->FP16 (Turing has no BF16 MMA). The mask saturates |x| >= 2^14 into the rescaled path above and
+// flushes |x| < 2^-14 to zero, which is FP16-subnormal loss only: magnitudes that small are below the FP32
+// accumulation floor here, and the overflow flag makes the caller rewrite the tile with an exact scale.
 __device__ __forceinline__ std::uint32_t bf16x2_to_f16x2_swar(std::uint32_t u, std::uint32_t& ovf_bits) {
   const std::uint32_t abs2 = u & 0x7fff7fffu;
   ovf_bits |= (abs2 + 0x397f397fu);
@@ -86,6 +89,7 @@ __global__ void __launch_bounds__(kThreads, kMinBlocks)
     alignas(128) __half b[2][kBN * k_bk];
   };
   __shared__ Smem sm;
+  __shared__ float red[2 * k_warps];
 
   const int batch = static_cast<int>(blockIdx.z);
   const int tile_m = static_cast<int>(blockIdx.x) >> log_tile;
@@ -145,7 +149,6 @@ __global__ void __launch_bounds__(kThreads, kMinBlocks)
       amax_a = fmaxf(amax_a, __shfl_xor_sync(0xffffffffu, amax_a, mask));
       amax_b = fmaxf(amax_b, __shfl_xor_sync(0xffffffffu, amax_b, mask));
     }
-    auto* red = reinterpret_cast<float*>(sm.a[st]);
     if (lane == 0) {
       red[warp] = amax_a;
       red[k_warps + warp] = amax_b;
@@ -252,31 +255,29 @@ __global__ void __launch_bounds__(kThreads, kMinBlocks)
       for (int ni = 0; ni < k_wn_tiles; ++ni) {
         const int gn = bn + wn * k_wn_stride + ni * 8 + 2 * t4;
         if (gn >= n) continue;
-        float v0 = alpha * acc[mi][ni][2 * rr];
         if (vec2_y && gn + 1 < n) {
-          float v1 = alpha * acc[mi][ni][2 * rr + 1];
+          const float2 bp = bias != nullptr
+                                ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(bias + gn))
+                                : make_float2(0.f, 0.f);
+          float v0 = alpha * (acc[mi][ni][2 * rr] + bp.x);
+          float v1 = alpha * (acc[mi][ni][2 * rr + 1] + bp.y);
           auto* dst2 = reinterpret_cast<__nv_bfloat162*>(yb + std::size_t(gr) * ldy + gn);
           if (beta != 0.f) {
             const float2 prev = __bfloat1622float2(*dst2);
             v0 += beta * prev.x;
             v1 += beta * prev.y;
           }
-          if (bias != nullptr) {
-            const float2 bp = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(bias + gn));
-            v0 += bp.x;
-            v1 += bp.y;
-          }
           *dst2 = __floats2bfloat162_rn(v0, v1);
         } else {
           __nv_bfloat16& dst0 = yb[std::size_t(gr) * ldy + gn];
+          float v0 = alpha * (acc[mi][ni][2 * rr] + (bias != nullptr ? __bfloat162float(bias[gn]) : 0.f));
           if (beta != 0.f) v0 += beta * __bfloat162float(dst0);
-          if (bias != nullptr) v0 += __bfloat162float(bias[gn]);
           dst0 = __float2bfloat16_rn(v0);
           if (gn + 1 < n) {
-            float v1 = alpha * acc[mi][ni][2 * rr + 1];
             __nv_bfloat16& dst1 = yb[std::size_t(gr) * ldy + gn + 1];
+            float v1 =
+                alpha * (acc[mi][ni][2 * rr + 1] + (bias != nullptr ? __bfloat162float(bias[gn + 1]) : 0.f));
             if (beta != 0.f) v1 += beta * __bfloat162float(dst1);
-            if (bias != nullptr) v1 += __bfloat162float(bias[gn + 1]);
             dst1 = __float2bfloat16_rn(v1);
           }
         }
