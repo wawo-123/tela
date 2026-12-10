@@ -111,8 +111,8 @@ lora_down_multi_kernel(DownArgs args) {
         const int gr = bm + r, gc = k0 + c * 8;
         const bool pred = (gr < args.M) && (gc < args.K);
         if (pred)
-          l2::cp_async16<l2::Evict::first>(sX[st] + swizzle128_offset(r, c),
-                                           args.x + std::size_t(gr) * args.K + gc, pf);
+          stage_bf16_for_mma<l2::Evict::first>(sX[st] + swizzle128_offset(r, c),
+                                               args.x + std::size_t(gr) * args.K + gc, pf);
         else
           cp_async_cg_16(sX[st] + swizzle128_offset(r, c), args.x, false);
       }
@@ -131,7 +131,7 @@ lora_down_multi_kernel(DownArgs args) {
           for (int j = 0; j < 8; ++j) gv[j] = __fdividef(gv[j], 1.f + __expf(-gv[j])) * uv[j];
           vo = pack8_bf16(gv);
         }
-        *reinterpret_cast<uint4*>(sX[st] + swizzle128_offset(r, c)) = vo;
+        store_bf16_for_mma(sX[st] + swizzle128_offset(r, c), vo);
       }
     }
   };
@@ -157,7 +157,8 @@ lora_down_multi_kernel(DownArgs args) {
         }
       }
       if (ap)
-        l2::cp_async16<l2::Evict::last>(sA[st] + swizzle128_offset(r_loc, c), ap + std::size_t(lr) * args.K + gc, pl);
+        stage_bf16_for_mma<l2::Evict::last>(sA[st] + swizzle128_offset(r_loc, c),
+                                            ap + std::size_t(lr) * args.K + gc, pl);
       else
         cp_async_cg_16(sA[st] + swizzle128_offset(r_loc, c), args.a[0], false);
     }
@@ -192,8 +193,8 @@ lora_down_multi_kernel(DownArgs args) {
         std::uint32_t b00, b10, b01, b11;
         ldmatrix_x4(b00, b10, b01, b11, sA[st] + swizzle128_offset(br, ks * 2 + ((lane >> 3) & 1)));
         const int n0 = ni2 * 2, n1 = n0 + 1;
-        mma_bf16_m16n8k16(acc[n0][0], acc[n0][1], acc[n0][2], acc[n0][3], a0, a1, a2, a3, b00, b10);
-        mma_bf16_m16n8k16(acc[n1][0], acc[n1][1], acc[n1][2], acc[n1][3], a0, a1, a2, a3, b01, b11);
+        mma_bf16_staged_m16n8k16(acc[n0][0], acc[n0][1], acc[n0][2], acc[n0][3], a0, a1, a2, a3, b00, b10);
+        mma_bf16_staged_m16n8k16(acc[n1][0], acc[n1][1], acc[n1][2], acc[n1][3], a0, a1, a2, a3, b01, b11);
       }
     }
     if (kt + 1 < num_k) cp_async_wait<0>();
@@ -311,8 +312,8 @@ lora_up_epilogue_kernel(UpArgs args) {
         const int idx = tid + it * 256, r = idx >> 2, c = idx & 3;
         const int gr = bm + r, gc = rk + c * 8;
         if (gr < args.M && gc < f_rank)
-          l2::cp_async16<l2::Evict::first>(smem.main.mid[st] + swizzle64_offset(r, c),
-                                           args.mid + std::size_t(gr) * args.R_tot + f_off + gc, pf);
+          stage_bf16_for_mma<l2::Evict::first>(smem.main.mid[st] + swizzle64_offset(r, c),
+                                               args.mid + std::size_t(gr) * args.R_tot + f_off + gc, pf);
         else
           cp_async_cg_16(smem.main.mid[st] + swizzle64_offset(r, c), args.mid, false);
       }
@@ -321,8 +322,8 @@ lora_up_epilogue_kernel(UpArgs args) {
         const int idx = tid + it * 256, r = idx >> 2, c = idx & 3;
         const int gr = bn + r, gc = rk + c * 8;
         if (gr < args.N && gc < f_rank)
-          l2::cp_async16<l2::Evict::last>(smem.main.up[st] + swizzle64_offset(r, c),
-                                          b_ptr + std::size_t(gr) * f_rank + gc, pl);
+          stage_bf16_for_mma<l2::Evict::last>(smem.main.up[st] + swizzle64_offset(r, c),
+                                              b_ptr + std::size_t(gr) * f_rank + gc, pl);
         else
           cp_async_cg_16(smem.main.up[st] + swizzle64_offset(r, c), b_ptr, false);
       }
@@ -355,10 +356,10 @@ lora_up_epilogue_kernel(UpArgs args) {
           const int n0 = ni2 * 2, n1 = n0 + 1;
 #pragma unroll
           for (int mi = 0; mi < 2; ++mi) {
-            mma_bf16_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3],
-                              a0[mi], a1[mi], a2[mi], a3[mi], b00, b10);
-            mma_bf16_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3],
-                              a0[mi], a1[mi], a2[mi], a3[mi], b01, b11);
+            mma_bf16_staged_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3],
+                                     a0[mi], a1[mi], a2[mi], a3[mi], b00, b10);
+            mma_bf16_staged_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3],
+                                     a0[mi], a1[mi], a2[mi], a3[mi], b01, b11);
           }
         }
       }

@@ -429,8 +429,8 @@ __global__ void __launch_bounds__(256, kInnerCfg == 1 ? 4 : 3)
 
 #pragma unroll
     for (int q = 0; q < 4; ++q)
-      l2::cp_async16<l2::Evict::last>(&sL[q][swz_bf16_64(l_r, l_c)],
-                                      l_down + std::size_t(l_r) * cols + k0 + q * 64 + l_c, pl);
+      stage_bf16_for_mma<l2::Evict::last>(&sL[q][swz_bf16_64(l_r, l_c)],
+                                          l_down + std::size_t(l_r) * cols + k0 + q * 64 + l_c, pl);
     cp_async_commit();
 
     float inv_sm[8];
@@ -459,8 +459,8 @@ __global__ void __launch_bounds__(256, kInnerCfg == 1 ? 4 : 3)
                          : l2::ld_stream<l2::Evict::first>(x + sr * cols + k0 + lane * 8, pf);
         }
         if constexpr (!HasNorm) {
-          *reinterpret_cast<uint4*>(&sX[h_x][swz_bf16_64(lr_base + wid, c_x)]) = raw0;
-          *reinterpret_cast<uint4*>(&sX[h_x][swz_bf16_64(lr_base + wid + 8, c_x)]) = raw1;
+          store_bf16_for_mma(&sX[h_x][swz_bf16_64(lr_base + wid, c_x)], raw0);
+          store_bf16_for_mma(&sX[h_x][swz_bf16_64(lr_base + wid + 8, c_x)], raw1);
         }
 
 #pragma unroll
@@ -481,7 +481,7 @@ __global__ void __launch_bounds__(256, kInnerCfg == 1 ? 4 : 3)
               for (int j = 0; j < 8; ++j) v[j] = v[j] * ir * wv[j] * (1.f + sc[j]) + sh[j];
               pack_bf16_8(v, raw);
               unpack_bf16(raw, v);
-              *reinterpret_cast<uint4*>(&sX[h_x][swz_bf16_64(lr, c_x)]) = raw;
+              store_bf16_for_mma(&sX[h_x][swz_bf16_64(lr, c_x)], raw);
               if constexpr (EmitNorm)
                 l2::store_f32x4_cs(reinterpret_cast<float*>(norm_out + std::size_t(local_row) * cols + k0 + lane * 8),
                                    *reinterpret_cast<const float4*>(&raw));
@@ -518,7 +518,8 @@ __global__ void __launch_bounds__(256, kInnerCfg == 1 ? 4 : 3)
           for (int it = 0; it < kInner; ++it) {
             std::uint32_t a0, a1, a2, a3;
             ldmatrix_x4(a0, a1, a2, a3, &sX[hq][swz_bf16_64(it * kTileM + a_r, ks * 16 + a_c)]);
-            mma_bf16_m16n8k16(acc[ot][it][0], acc[ot][it][1], acc[ot][it][2], acc[ot][it][3], a0, a1, a2, a3, b0, b1);
+            mma_bf16_staged_m16n8k16(acc[ot][it][0], acc[ot][it][1], acc[ot][it][2], acc[ot][it][3],
+                                     a0, a1, a2, a3, b0, b1);
           }
         }
       }

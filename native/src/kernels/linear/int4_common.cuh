@@ -411,6 +411,55 @@ __device__ __forceinline__ void mma_bf16_m16n8k16(float& d0, float& d1, float& d
 #endif
 }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
+__device__ __forceinline__ uint4 bf16x8_to_f16x8_raw(uint4 raw) {
+  const auto* src = reinterpret_cast<const __nv_bfloat162*>(&raw);
+  uint4 out;
+  auto* dst = reinterpret_cast<__half2*>(&out);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 f = __bfloat1622float2(src[i]);
+    dst[i] = __floats2half2_rn(f.x, f.y);
+  }
+  return out;
+}
+#endif
+
+template <l2::Evict Ev>
+__device__ __forceinline__ void stage_bf16_for_mma(void* smem_dst, const void* gmem_src, std::uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  l2::cp_async16<Ev>(smem_dst, gmem_src, pol);
+#else
+  (void)pol;
+  *static_cast<uint4*>(smem_dst) = bf16x8_to_f16x8_raw(__ldg(static_cast<const uint4*>(gmem_src)));
+#endif
+}
+
+__device__ __forceinline__ void store_bf16_for_mma(void* smem_dst, uint4 raw_bf16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  *static_cast<uint4*>(smem_dst) = raw_bf16;
+#else
+  *static_cast<uint4*>(smem_dst) = bf16x8_to_f16x8_raw(raw_bf16);
+#endif
+}
+
+__device__ __forceinline__ void mma_bf16_staged_m16n8k16(float& d0, float& d1, float& d2, float& d3,
+                                                         std::uint32_t a0, std::uint32_t a1,
+                                                         std::uint32_t a2, std::uint32_t a3,
+                                                         std::uint32_t b0, std::uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  mma_bf16_m16n8k16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+#else
+  float d[4] = {d0, d1, d2, d3};
+  const std::uint32_t a[4] = {a0, a1, a2, a3};
+  h3::kernels::mma_m16n8k16_f16(d, a, b0, b1);
+  d0 = d[0];
+  d1 = d[1];
+  d2 = d[2];
+  d3 = d[3];
+#endif
+}
+
 __device__ __forceinline__ void mma_s8_m16n8k32_zero(std::int32_t& d0, std::int32_t& d1, std::int32_t& d2,
                                                             std::int32_t& d3, std::uint32_t a0, std::uint32_t a1,
                                                             std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,

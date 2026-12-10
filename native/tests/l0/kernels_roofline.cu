@@ -651,6 +651,9 @@ void bench_int4_swiglu(BenchCtx& ctx, const ShapeCase& sc, bool is_w4a8, bool ha
                             (has_br ? "true>" : "false>");
   const std::string shape = mtag + "x14336x5376";
   if (!ctx.want(kname, shape)) return;
+  if (!linear::swiglu_quant_supported(linear::Format::int4, is_w4a8 ? linear::Path::w4a8 : linear::Path::base,
+                                      k_dit_group))
+    return;
 
   const auto coded_sz = [&](int cols) {
     return align256(is_w4a8 ? linear::w4a8::coded_bytes(linear::Input::plain, m, cols, k_dit_rank, k_dit_group)
@@ -1406,7 +1409,7 @@ int main(int argc, char** argv) {
   return test_gpu::run("kernels_roofline", [&] {
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
-    if (prop.major < 8) throw check::Skip{"requires sm_80+"};
+    if (prop.major * 10 + prop.minor < 75) throw check::Skip{"requires sm_75+"};
 
     std::string filter, json_path;
     bool strict = false;

@@ -244,6 +244,10 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
 
   int device = 0;
   CUDA_CHECK(cudaGetDevice(&device));
+  if (device_sm(device) < 80 && g.ab_type == CUDA_R_16BF && g.cd_type == CUDA_R_16BF) {
+    sm75_bf16_dense_gemm(g, stream);
+    return true;
+  }
   const cublasLtHandle_t lt = lt_handle(device);
   const std::size_t ws_bytes = g.workspace != nullptr ? g.workspace_bytes : 0;
   const AlgoKey key{device, g.m, g.n, g.k, g.batches, ldw, ldx, ldy, g.stride_w, g.stride_x, g.stride_y, int(g.ab_type),
@@ -303,13 +307,7 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
     algo_cache.emplace(key, std::move(created));
   }
 
-  if (!entry->found) {
-    if (device_sm(device) < 80 && g.ab_type == CUDA_R_16BF && g.cd_type == CUDA_R_16BF) {
-      sm75_bf16_dense_gemm(g, stream);
-      return true;
-    }
-    return false;
-  }
+  if (!entry->found) return false;
   if (g.bias != nullptr) {
     check_lt(cublasLtMatmulDescSetAttribute(entry->d.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &g.bias, sizeof(g.bias)),
              "BIAS_POINTER");
